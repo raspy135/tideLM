@@ -115,7 +115,12 @@ experts. TideLM decides which share, keeps deciding, and cheaply covers the rest
      round drafts, and serves from the round after (`GLM_HOT_ASYNC=1`, the example profiles'). A
      miss carrying ≥ 0.3 is not left to the next round: it is read before its layer's MoE runs
      and computed exactly (`GLM_HOT_RESCUE`; 0.3 since 2026-11-18, at the bench's speed of 0.4). `GLM_HOT_ASYNC=0` reads every one that way, for
-     about 5% of the decode speed.
+     about 5% of the decode speed. Must-rescue (`GLM_HOT_MUST=0.3`, the default) lifts the rescue's
+     two reads a pass: every missed pick at that share is read, into the prefill loads' scratch
+     slots. After a sudden change of topic mid-answer (English to Japanese, Chinese, law; bit280)
+     the error rate rises from 27% to 77% and is back by ~64 tokens; must-rescue took tokens 8-32
+     after the switch from 52.8% to 44.4% wrong ([-13.2, -3.5] points) and changed nothing on steady
+     text, for ~1% of the bench's time.
    - Prefill loads, every model (`GLM_PF_LOAD`, `DSV41_PF_LOAD`, on by default): per MoE layer and
      prompt chunk, the missing experts carrying at least 4 tokens' worth of the chunk's routing are
      read into 32 scratch slots before the layer's MoE and computed exactly, instead of on

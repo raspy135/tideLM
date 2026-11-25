@@ -8,7 +8,7 @@
 //!                 [--hot 1] [--hot-async 0] [--hot-keep 32] [--hot-rescue 0.4] [--depth 7] [--cal 0.36 | --dyn 0.9] [--lookup 8] [--copy 1]
 //!                 [--adapt 1] [--adapt-every 200] [--adapt-prefill 512] [--adapt-decode 256]
 //!                 [--bg-every 2] [--loop-break 12] [--two-pass 512] [--two-pass-miss 0.15] [--preload 512]
-//!                 [--lanes 1] [--lane-chunk 1024] [--pf-load 4] [--pf-load-slots 32]
+//!                 [--lanes 1] [--lane-chunk 1024] [--pf-load 4] [--pf-load-slots 32] [--hot-must 0.3]
 //!                 [--state-db FILE] [--host 0.0.0.0] [--port 8000] [--served-model-name glm-5.3]
 //!
 //! The routing history: --db is read at boot (the Python engine's torch.save .pt or this
@@ -34,7 +34,7 @@ pub fn is_glm(model_dir: &std::path::Path) -> bool {
 }
 
 pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
-    const VALUED: [&str; 59] = ["--pf-load", "--pf-load-slots", "--exlr8-round", "--kv-tokens", "--bench-nll-ab", "--bench-nll-adapt", "--hot-predict", "--hot-victim", "--hot-rescue", "--bench-prefill-ab", "--bench-ab", "--bench-ab-rounds", "--bench-nll-skip", "--bench-nll-rows", "--bench-nll-max", "--lanes", "--lane-chunk", "--bench-nll-out", "--bench-nll", "--bench-widths", "--copy", "--hot-async", "--bench-width", "--bench-ctx", "--model-dir", "--pack", "--db", "--state-db", "--world", "--rank", "--addr", "--slots",
+    const VALUED: [&str; 60] = ["--hot-must", "--pf-load", "--pf-load-slots", "--exlr8-round", "--kv-tokens", "--bench-nll-ab", "--bench-nll-adapt", "--hot-predict", "--hot-victim", "--hot-rescue", "--bench-prefill-ab", "--bench-ab", "--bench-ab-rounds", "--bench-nll-skip", "--bench-nll-rows", "--bench-nll-max", "--lanes", "--lane-chunk", "--bench-nll-out", "--bench-nll", "--bench-widths", "--copy", "--hot-async", "--bench-width", "--bench-ctx", "--model-dir", "--pack", "--db", "--state-db", "--world", "--rank", "--addr", "--slots",
                                 "--max-seq", "--chunk", "--hot", "--hot-keep", "--depth", "--cal", "--dyn", "--lookup",
                                 "--adapt", "--adapt-every", "--adapt-prefill", "--adapt-decode", "--bg-every", "--loop-break",
                                 "--two-pass", "--two-pass-miss", "--host", "--port", "--served-model-name", "--moe-rows",
@@ -108,13 +108,14 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         pf_slots: pf_slots,
         pack: PathBuf::from(&pack),
         lanes: num("--lanes", 1.0)? as usize,
-        guard_extra: format!("graphs {} hot {} async {} predict {} victim {} rescue {} oracle {} prefix {} gb {} preload {} exlr8-round {} pf-load {pf_load}",
+        guard_extra: format!("graphs {} hot {} async {} predict {} victim {} rescue {} oracle {} prefix {} gb {} preload {} exlr8-round {} pf-load {pf_load} must {}",
                              args.iter().any(|a| a == "--graphs"),
                              arg(args, "--hot").unwrap_or_else(|| "1".into()), arg(args, "--hot-async").unwrap_or_default(),
                              arg(args, "--hot-predict").unwrap_or_default(), arg(args, "--hot-victim").unwrap_or_default(),
                              arg(args, "--hot-rescue").unwrap_or_default(),
                              tidelm_glm::adapt::HotOracle::guard(rank)?, arg(args, "--prefix-disk").is_some(), arg(args, "--prefix-disk-gb").unwrap_or_default(),
-                             arg(args, "--preload").unwrap_or_default(), if exlr8_exact { "exact" } else { "fast" }),
+                             arg(args, "--preload").unwrap_or_default(), if exlr8_exact { "exact" } else { "fast" },
+                             arg(args, "--hot-must").unwrap_or_else(|| "0.3".into())),
     };
     tidelm_cuda::set_device(0)?;
     let e = cfg.experts;
@@ -197,6 +198,40 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         eng.enable_pf_load(pf_load, pf_slots)?;
         log(&format!("[glm] prefill loads on: a missing expert with {pf_load} tokens' worth of a prefill sub-chunk's routing read \
                       in before its layer's MoE, {pf_slots} scratch slots"));
+    }
+    // --hot-must TH (GLM_HOT_MUST): must-rescue, every missed decode pick with at least TH of its row's
+    // routed weight read before its layer's MoE, no budget (tidelm_glm::pfload must_point), into the
+    // prefill loads' scratch slots, kept over a victim after; 0 off. It rides on async hot reads and
+    // needs the scratch slots: without either it is off (an explicit --hot-must without async hot reads
+    // is refused). 0.3 by default, GLM_HOT_RESCUE's threshold, whose two reads a pass it then lifts.
+    // bit280, 2026-11-24, serving settings (adaptation, async hot reads, rescue 0.3, prefill loads) but
+    // one lane, one boot an arm from the same history (boots are deterministic: a repeat of the off arm
+    // gave the same dump byte for byte). Six texts switching topic mid-answer (English code / an ML
+    // report -> Japanese, Chinese, English law; history -> code; Japanese -> English), scored 64 tokens
+    // before the switch to 1,087 after; error = top-1 disagreement with the text, against off:
+    //   TH    8-32 after        0-64 after          64-256    before   steady texts   reads a pass
+    //   0.3   -8.3 pts, NLL -0.16 [-0.31, -0.04]   -4.4 [-7.3, -1.3]   -1.6     +0.3     -0.003         2.0 / 1.3
+    //   0.4   -3.5               -2.9 [-5.5, -0.3]   -1.1     +1.6     -0.001         0.43 / 0.31
+    //   0.5   -2.1               -0.5                -0.8     +1.3     +0.004         0.12 / 0.08
+    //   0.6   -1.4               -0.5                 0.0     +1.9     -0.001         0.03 / 0.03
+    // Off, the error went 27% before the switch -> 77% (0-8) -> 71% (8-16) -> 44% (16-32) -> 33% (32-64)
+    // -> 27% by 64; no setting moves the first 8 tokens (the new text itself is unpredictable). Steady
+    // texts: the ten far-domain prompts' 512 tokens, NLL within +-0.004 at every TH. Bench time 187 s
+    // against 187 off (steady), 224 against 221 (switches); decode tok/s not measured with bench.py.
+    // Switching topic inside the prompt (answer in the new text) showed no spike to cut (23% error,
+    // every arm): prefill loads and the post-prefill adaptation already cover it.
+    let must_arg = arg(args, "--hot-must");
+    let must: f32 = must_arg.as_deref().unwrap_or("0.3").trim().parse().map_err(|e| format!("--hot-must: {e}"))?;
+    if must > 0.0 {
+        let asynch = eng.hot.as_ref().is_some_and(|h| h.asynch.is_some());
+        if eng.pf.is_none() {
+            log("[glm] must rescue off: no prefill-load scratch slots to read into");
+        } else if !asynch && must_arg.is_none() {
+            log("[glm] must rescue off: it rides on async hot reads");
+        } else {
+            eng.enable_must(must)?;
+            log(&format!("[glm] must rescue on: every missed decode pick with share >= {must} read before its layer's MoE"));
+        }
     }
     // GLM-5.3-Flash's image input (GLM_VISION=1): the tower and a request's features on demand
     if eng.cfg.is_flash() && std::env::var("GLM_VISION").as_deref() == Ok("1") {
@@ -651,7 +686,21 @@ fn bench_nll(eng: &mut Engine, path: &str, text: &Text, keep: usize, out: Option
     for line in std::fs::read_to_string(path)?.lines().filter(|l| !l.trim().is_empty()) {
         let v: serde_json::Value = serde_json::from_str(line)?;
         let cat = v["category"].as_str().unwrap_or("all").to_string();
-        let ids = text.encode(v["text"].as_str().unwrap_or("")).map_err(|e| format!("{path}: {e:?}"))?;
+        let mut ids = text.encode(v["text"].as_str().unwrap_or("")).map_err(|e| format!("{path}: {e:?}"))?;
+        // a sudden change of topic: {"then": TEXT, "cut": N} continues the text's first N tokens with
+        // TEXT's, and each dumped token carries its position from the switch; "skip" sets the line's
+        // own prefill (so a switch can fall inside the prompt or inside the scored passes)
+        let switch = match v["then"].as_str() {
+            Some(then) => {
+                let cut = v["cut"].as_u64().ok_or(format!("{path}: \"then\" needs \"cut\""))? as usize;
+                ids.truncate(cut);
+                let at = ids.len();
+                ids.extend(text.encode(then).map_err(|e| format!("{path}: {e:?}"))?);
+                Some(at)
+            }
+            None => None,
+        };
+        let skip = &v["skip"].as_u64().map(|x| x as usize).unwrap_or(*skip);
         if ids.len() < skip + 16 {
             continue;
         }
@@ -659,7 +708,7 @@ fn bench_nll(eng: &mut Engine, path: &str, text: &Text, keep: usize, out: Option
         eng.set_pos(0)?;
         eng.forward(&ids[..*skip], false)?;
         if check.is_some_and(|c| c == ntext) {
-            prefill_check(eng, &ids, *skip, ntext)?;
+            prefill_check(eng, ids, *skip, ntext)?;
         }
         ntext += 1;
         if adapt {
@@ -687,7 +736,11 @@ fn bench_nll(eng: &mut Engine, path: &str, text: &Text, keep: usize, out: Option
                 let nll = m as f64 + z.ln() - zt;
                 if let Some(f) = dump.as_mut() {
                     use std::io::Write;
-                    writeln!(f, "{} {nll:.6} {}", v["category"].as_str().unwrap_or("all"), (am[r] == t) as u8)?;
+                    match switch {
+                        Some(at) => writeln!(f, "{} {nll:.6} {} {}", v["category"].as_str().unwrap_or("all"), (am[r] == t) as u8,
+                                             (i + r + 1) as i64 - at as i64)?,
+                        None => writeln!(f, "{} {nll:.6} {}", v["category"].as_str().unwrap_or("all"), (am[r] == t) as u8)?,
+                    }
                 }
                 a.0 += nll;
                 a.1 += nll * nll;
@@ -731,6 +784,9 @@ fn bench_nll(eng: &mut Engine, path: &str, text: &Text, keep: usize, out: Option
               st.hot_wait_s - s0.2);
     if eng.pf.is_some() {
         eprintln!("bench-nll: {}", st.pf.bench_line(&pf0));
+        if eng.pf.as_ref().is_some_and(|p| p.must_boot.is_some()) {
+            eprintln!("bench-nll: {}", st.pf.must_line(&pf0));
+        }
     }
     if last {
         eng.stop_follower()?;

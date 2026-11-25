@@ -15,6 +15,18 @@ exactly what it says: the defaults are not settled and the measurements are inco
 
 ## Unreleased
 
+- **Must-rescue, on by default** (`GLM_HOT_MUST=0.3`, GLM engine): in a decode pass every missed pick
+  with at least 0.3 of its row's routed weight is read before its layer's MoE, with no budget
+  (`GLM_HOT_RESCUE` reads two a pass), into the prefill loads' 32 scratch slots, and kept over a victim
+  after. bit280, serving settings, six texts switching topic mid-answer, one boot an arm (boots are
+  deterministic): off, the error rate goes 27% -> 77% / 71% / 44% / 33% at 0-8 / 8-16 / 16-32 / 32-64
+  tokens after the switch and back by 64; at 0.3, tokens 8-32 -8.3 points [-13.2, -3.5] (NLL -0.16),
+  0-64 -4.4 [-7.3, -1.3], 64-256 -1.6; 0.4 / 0.5 / 0.6 cut less (-2.9 / -0.5 / -0.5 over 0-64) and
+  cost 1.3-1.9 points before the switch, which 0.3 does not. Steady texts unchanged (NLL within
+  +-0.004); 2.0 must reads a pass after switches, 1.3 on steady text; bench time 224 s against 221
+  (switches), 187 against 187 (steady). Decode tok/s with `bench/bench.py` not measured. The GLM
+  bench gained topic switches (`{"then": TEXT, "cut": N}` lines, a per-line `"skip"`, each dumped
+  token's position from the switch).
 - **Prefill loads in every engine, on by default** (`DSV41_PF_LOAD=4` on DeepSeek, new in
   `rust/crates/tidelm-engine/src/pfload.rs`; `GLM_PF_LOAD=4` now on Inkling 2 and GLM-5.3-Flash too).
   DeepSeek: in a prompt's eager steps each backbone layer routes exactly first; its heavy missing

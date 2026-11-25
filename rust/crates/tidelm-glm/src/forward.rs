@@ -84,9 +84,9 @@ const OP_SNAP_COMMIT: u32 = 14;
 
 /// Schedule knobs a benchmark can switch on both ranks inside one boot (Engine::bench_knob): each
 /// moves no value, only when and where kernels run.
-pub const BENCH_KNOBS: [&str; 21] = ["l2pf", "pdl", "evict_first", "evict_kvb", "evict_skinny", "mla_half", "index_side", "fat",
+pub const BENCH_KNOBS: [&str; 22] = ["l2pf", "pdl", "evict_first", "evict_kvb", "evict_skinny", "mla_half", "index_side", "fat",
                                       "split", "osplit", "qsplit", "rot1", "round", "hot_plan", "rescue", "hc_fused", "flash_pf", "flash_both", "draft_vocab",
-                                      "ink_fuse", "pfload"];
+                                      "ink_fuse", "pfload", "must"];
 
 /// Lanes a pass may carry (glm.cu kMaxLanes).
 pub const MAX_LANES: usize = 4;
@@ -1775,7 +1775,8 @@ impl Engine {
             self.layer_pre(end, t, false)?;
             self.moe_exact(end, 0, t)?;
             self.prefetch_join()?;
-            if let Some(h) = self.hot.as_ref().filter(|h| h.asynch.is_none() || h.rescue.is_some()) {
+            let must = self.pf.as_ref().is_some_and(|p| p.must.is_some());
+            if let Some(h) = self.hot.as_ref().filter(|h| h.asynch.is_none() || h.rescue.is_some() || must) {
                 // a segment its own graph (synchronous or rescue hot reads): its side work ends inside it
                 self.shared_join()?;
                 unsafe {
@@ -2615,7 +2616,9 @@ impl Engine {
         } else if t <= MAX_ROWS && self.graphs {
             // segments with host points when hot reads are synchronous, or GLM_HOT_RESCUE reads
             // inline beside the async plan; else the whole pass one graph (its table copy inside)
-            if self.hot.as_ref().is_some_and(|h| h.asynch.is_none() || h.rescue.is_some()) {
+            // (or GLM_HOT_MUST's, pfload.rs)
+            let must = self.pf.as_ref().is_some_and(|p| p.must.is_some());
+            if self.hot.as_ref().is_some_and(|h| h.asynch.is_none() || h.rescue.is_some() || must) {
                 self.hot_begin();
                 let n = self.moe_layers.len();
                 for seg in 0..=n {
@@ -2916,7 +2919,7 @@ impl Engine {
         if name == "rescue" {
             return self.bench_knob(name, true); // a rescue A/B boots with it on
         }
-        if name == "pfload" {
+        if name == "pfload" || name == "must" {
             return self.bench_knob(name, true); // as rescue: an A/B boots with it on
         }
         if name == "round" {
@@ -3015,6 +3018,11 @@ impl Engine {
             20 => match self.pf.as_mut() {
                 Some(p) => p.on = on,
                 None => return Err("bench knob pfload: boot with GLM_PF_LOAD".into()),
+            },
+            // GLM_HOT_MUST between the boot's threshold and off
+            21 => match self.pf.as_mut() {
+                Some(p) if p.must_boot.is_some() => p.must = if on { p.must_boot } else { None },
+                _ => return Err("bench knob must: boot with GLM_HOT_MUST".into()),
             },
             _ => return Err(format!("bench knob {code}").into()),
         }

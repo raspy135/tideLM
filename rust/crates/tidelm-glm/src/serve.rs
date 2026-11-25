@@ -1010,6 +1010,7 @@ impl Server {
                            r1.preload - r0.preload, (r1.preload_mb - r0.preload_mb) / 1_000_000, r1.preload_s - r0.preload_s,
                            s.fallbacks);
         let line = if self.eng.pf.is_some() { format!("{line}, {}", r1.pf.line(&r0.pf)) } else { line };
+        let line = if self.eng.pf.as_ref().is_some_and(|p| p.must.is_some()) { format!("{line}, {}", r1.pf.must_line(&r0.pf)) } else { line };
         let (id, lane, prompt) = (run.job.id, run.lane, run.job.prompt.clone());
         let rkeys: Vec<u128> = run.job.images.iter().map(crate::flash_image::image_key).collect();
         let pkey = store_tokens(&prompt, &run.job.images, &rkeys);

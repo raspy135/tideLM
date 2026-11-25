@@ -150,6 +150,19 @@ if [[ -n "${GLM_MODEL_DIR:-}" ]]; then
             echo "--- GLM_HOT_RESCUE=$GLM_HOT_RESCUE not applied: it rides on async hot reads (GLM_HOT=1, GLM_HOT_ASYNC=1)"
         fi
     fi
+    # GLM_HOT_MUST=TH (GLM_HOT_ASYNC=1): must-rescue, every missed decode pick with share >= TH read
+    # before its layer's MoE with no budget (GLM_HOT_RESCUE reads two a pass), into the prefill loads'
+    # scratch slots, kept over a victim after. Unset: the server's default, 0.3 (off without async hot
+    # reads); 0: off. Another TH is passed beside async hot reads only.
+    if [[ "${GLM_HOT_MUST:-}" == 0 ]]; then
+        args+=(--hot-must 0)
+    elif [[ -n "${GLM_HOT_MUST:-}" ]]; then
+        if [[ "${GLM_HOT:-0}" == 1 && "${GLM_HOT_ASYNC:-0}" == 1 ]]; then
+            args+=(--hot-must "$GLM_HOT_MUST")
+        else
+            echo "--- GLM_HOT_MUST=$GLM_HOT_MUST not applied: it rides on async hot reads (GLM_HOT=1, GLM_HOT_ASYNC=1)"
+        fi
+    fi
     # GLM_PF_LOAD=TH: a prefill chunk's missing experts whose summed share over a MoE sub-chunk's
     # rows reaches TH tokens' worth are read in before the layer's MoE instead of computing on
     # substitutes (tidelm-glm pfload.rs), into GLM_PF_LOAD_SLOTS scratch slots (32) taken out of
