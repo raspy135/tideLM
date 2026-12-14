@@ -302,8 +302,11 @@ pub struct Stats {
     /// copy rounds that copied the prompt by the long rule (GLM_COPY)
     pub long_copies: usize,
     pub fallbacks: usize,
-    /// rows of a pass with no finite logit (a NaN hidden state): the request ends as an error
+    /// target rows (the model's own, not drafts) with no finite logit: the request ends as an error
     pub nan_rows: usize,
+    /// MTP draft rows with no finite logit: each ends its round's chain (the verify decides the
+    /// token, as for a plain step), the request goes on and its lane is emptied at its end
+    pub draft_nan_rows: usize,
     pub loop_breaks: usize,
     pub two_pass: usize,
     /// rounds that verified beside another lane's rows (a request's)
@@ -478,10 +481,30 @@ impl Server {
         }
     }
 
-    /// Row `row` of the last pass as a distribution (sampled requests).
+    /// Row `row` of the last pass as a distribution (sampled requests): a target row, the
+    /// model's own output. A row with no finite logit ends the request as an error.
     fn dist(&mut self, row: usize, temp: f32, top_p: f32, st: &mut Stats) -> Result<Dist> {
-        if let Some(d) = nucleus(&self.eng.candidates(row), temp, top_p) {
+        if let Some(d) = self.dist_finite(row, temp, top_p, st)? {
             return Ok(d);
+        }
+        // a whole row of NaN (seen 2026-10-29 past 162K and 2026-11-01 four times past 323K, one
+        // request in ~10 at that context, cause not found; which of them were draft rows, which
+        // ended requests until 2026-12-13, is not known): the request ends with an error (finish),
+        // the pair stays up. The row draws a stop token so its lane's round ends; rank 1 follows
+        // the mirrored calls as for any token.
+        eprintln!("warning: no finite logit in row {row} of the last pass (lane {}, position {}); the request ends as an error",
+                  self.eng.lane, self.eng.pos);
+        self.stats.nan_rows += 1;
+        st.nan_rows += 1;
+        let stop = self.eng.cfg.eos.first().copied().unwrap_or(0);
+        Ok(vec![(stop, 1.0)])
+    }
+
+    /// Row `row` of the last pass as a distribution, None when it has no finite logit (the
+    /// caller decides what that means: a target row's is fatal, an MTP draft row's ends its chain).
+    fn dist_finite(&mut self, row: usize, temp: f32, top_p: f32, st: &mut Stats) -> Result<Option<Dist>> {
+        if let Some(d) = nucleus(&self.eng.candidates(row), temp, top_p) {
+            return Ok(Some(d));
         }
         self.stats.fallbacks += 1;
         st.fallbacks += 1;
@@ -490,22 +513,27 @@ impl Server {
         // past 162K; cause not found): logged, taken as -inf, the row sampled from what is left
         let nan = z.iter().filter(|v| v.is_nan()).count();
         if nan > 0 {
-            eprintln!("warning: {nan} NaN logits in row {row} of the last pass (lane {}, position {}); sampled as -inf",
-                      self.eng.lane, self.eng.pos);
             z.iter_mut().filter(|v| v.is_nan()).for_each(|v| *v = f32::NEG_INFINITY);
         }
         let d = dist_from_logits(&z, temp, top_p);
         if d.is_empty() {
-            // a whole row of NaN (seen 2026-10-29 past 162K and 2026-11-01 four times past
-            // 323K, one request in ~10 at that context, cause not found): the request ends with an
-            // error (finish), the pair stays up. The row draws a stop token so its lane's round
-            // ends; rank 1 follows the mirrored calls as for any token.
-            self.stats.nan_rows += 1;
-            st.nan_rows += 1;
-            let stop = self.eng.cfg.eos.first().copied().unwrap_or(0);
-            return Ok(vec![(stop, 1.0)]);
+            return Ok(None);
         }
-        Ok(d)
+        if nan > 0 {
+            eprintln!("warning: {nan} NaN logits in row {row} of the last pass (lane {}, position {}); sampled as -inf",
+                      self.eng.lane, self.eng.pos);
+        }
+        Ok(Some(d))
+    }
+
+    /// Both ranks' scan of `lane`'s caches and kept hidden for non-finite values (Engine::nan_scan;
+    /// rank 1 logs its own line), once a request: where a NaN row's state is bad, by layer, cache
+    /// and position, for the cause no log has shown yet.
+    fn nan_scan(&mut self, lane: usize, id: u64, why: &str) -> Result<()> {
+        let t0 = Instant::now();
+        let s = self.eng.nan_scan(lane)?;
+        (self.log)(&format!("[nan-scan] request {id}, {why}: rank 0 {s} ({:.2} s)", t0.elapsed().as_secs_f64()));
+        Ok(())
     }
 
     /// Row `row`'s chain probability for a greedy draft: max softmax probability (T = 1).
@@ -936,6 +964,9 @@ impl Server {
 
     /// A request's end: its Done event, its prompt's rows to the disk store, its line.
     fn finish(&mut self, mut run: Run, finish: Finish) -> Result<()> {
+        if run.stats.nan_rows > 0 {
+            self.nan_scan(run.lane, run.job.id, "a target row")?;
+        }
         let finish = if run.stats.nan_rows > 0 && !matches!(finish, Finish::Error(_) | Finish::Cancelled) {
             Finish::Error(format!("{} row(s) of a pass had no finite logits (NaN) in lane {} near position {}", run.stats.nan_rows,
                                   run.lane, self.eng.lane_pos(run.lane)))
@@ -989,6 +1020,8 @@ impl Server {
         let r1 = &self.eng.res.stats;
         let r0 = &run.res0;
         let nan = if s.nan_rows > 0 { format!(", NaN rows {}", s.nan_rows) } else { String::new() };
+        let nan = if s.draft_nan_rows > 0 { format!("{nan}, draft rows with no finite logit {}", s.draft_nan_rows) } else { nan };
+        let poisoned = s.draft_nan_rows > 0 || s.nan_rows > 0;
         let beside = if s.shared_rounds > 0 {
             format!(" ({} of {} rounds beside another lane; hot reads and swaps are the lanes')", s.shared_rounds, s.rounds)
         } else {
@@ -1016,7 +1049,13 @@ impl Server {
         let pkey = store_tokens(&prompt, &run.job.images, &rkeys);
         let mut job = run.job;
         (job.sink)(Event::Done(finish, run.g));
-        if ok {
+        if poisoned {
+            // a pass over the lane's rows went non-finite (the MTP layer's, so far: its cache, as the
+            // retries that reused the rows failed the same way), so none of them is kept or saved: a
+            // retry or the conversation's next turn restores its last saved prompt and prefills the rest
+            let freed = self.eng.kv_shrink(lane, 0)?;
+            (self.log)(&format!("[nan] request {id}: lane {lane} emptied ({freed} chunks back), its prompt not saved"));
+        } else if ok {
             self.eng.select(lane)?;
             self.disk_save(&prompt, &pkey)?;
         }
@@ -1278,24 +1317,43 @@ impl Server {
                     blocks[k].row = Some(row);
                 }
             }
+            let vocab = self.eng.cfg.vocab;
+            let mut scans: Vec<usize> = vec![]; // the runs whose first draft row with no finite logit came this round
             let mut step = 0usize;
             while let Some(t) = toks.take() {
                 let mut next: Vec<(usize, u32, usize)> = vec![]; // (block, draft, its row)
                 for k in 0..blocks.len() {
                     let Some(row) = blocks[k].row.take() else { continue };
                     let r = &mut runs[blocks[k].i];
-                    let (d, q, pk) = if r.greedy {
-                        (t[row], None, self.greedy_p(row))
+                    let drawn = if r.greedy {
+                        // argmax's "none" (0x7fffffff, past the vocabulary): no finite logit
+                        ((t[row] as usize) < vocab).then(|| (t[row], None, self.greedy_p(row)))
                     } else {
                         let (temp, top_p) = (r.temp, r.top_p);
                         let mut st = std::mem::take(&mut r.stats);
-                        let q = self.dist(row, temp, top_p, &mut st);
+                        let q = self.dist_finite(row, temp, top_p, &mut st);
                         let r = &mut runs[blocks[k].i];
                         r.stats = st;
-                        let q = q?;
-                        let d = draw(&q, &mut r.rng);
-                        let pk = prob_of(&q, d) as f64;
-                        (d, Some(q), pk)
+                        q?.map(|q| {
+                            let d = draw(&q, &mut r.rng);
+                            let pk = prob_of(&q, d) as f64;
+                            (d, Some(q), pk)
+                        })
+                    };
+                    let Some((d, q, pk)) = drawn else {
+                        // an MTP row with no finite logit: the chain ends before it and the verify decides
+                        // the next token, as in a plain step. Until 2026-12-13 it counted as a NaN row and
+                        // ended the request as an error though the target's rows were finite: 12 requests
+                        // in 2026-12-11's boot, three turns (at 206K, 17.9K and 21.1K) and their retries,
+                        // which reused the lane's rows and failed again; every warning at the drafting
+                        // position, before the verify pass moved it, and no verify row among them
+                        let r = &mut runs[blocks[k].i];
+                        r.stats.draft_nan_rows += 1;
+                        self.stats.draft_nan_rows += 1;
+                        if r.stats.draft_nan_rows == 1 {
+                            scans.push(blocks[k].i);
+                        }
+                        continue;
                     };
                     let b = &mut blocks[k];
                     b.conf *= pk;
@@ -1326,6 +1384,12 @@ impl Server {
                 for (row, &(k, _, _)) in next.iter().enumerate() {
                     blocks[k].row = Some(row);
                 }
+            }
+            for i in scans {
+                let (id, lane) = (runs[i].job.id, runs[i].lane);
+                (self.log)(&format!("[nan] request {id}: an MTP draft row with no finite logit in lane {lane} at position {}; \
+                                     its chain ends there, the request goes on", self.eng.lane_pos(lane)));
+                self.nan_scan(lane, id, "a draft row")?;
             }
         }
         // one verify pass: every lane's anchor and drafts (one lane: forward, whose path by width

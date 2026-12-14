@@ -81,6 +81,7 @@ const OP_FORWARD_PART: u32 = 11;
 const OP_BENCH_KNOB: u32 = 12;
 const OP_SNAP_WANT: u32 = 13;
 const OP_SNAP_COMMIT: u32 = 14;
+const OP_NAN_SCAN: u32 = 15;
 
 /// Schedule knobs a benchmark can switch on both ranks inside one boot (Engine::bench_knob): each
 /// moves no value, only when and where kernels run.
@@ -2743,6 +2744,107 @@ impl Engine {
         Ok(())
     }
 
+    /// `lane`'s caches and kept hidden scanned for non-finite values on both ranks, each its own
+    /// copies (rank 1 logs its line): by layer, cache and position. Read only, the stream waited
+    /// for: changes nothing either rank computes. For a pass that came back with no finite logit
+    /// (Server::nan_scan), whose cause no log has shown.
+    pub fn nan_scan(&mut self, lane: usize) -> Result<String> {
+        self.mirror(|m| {
+            m.u32(OP_NAN_SCAN).u32(lane as u32);
+        })?;
+        self.nan_scan_local(lane)
+    }
+
+    fn nan_scan_local(&self, lane: usize) -> Result<String> {
+        // a cache's element: FP8 e4m3 (NaN S.1111.111, no infinity), BF16, or FP32 (its high half
+        // a BF16's bits); every buffer is u16 elements
+        #[derive(Clone, Copy)]
+        enum Ty {
+            Fp8,
+            Bf16,
+            F32,
+        }
+        fn bad(ty: Ty, row: &[u16]) -> bool {
+            let nf = |x: u16| x & 0x7f80 == 0x7f80;
+            match ty {
+                Ty::Fp8 => row.iter().any(|&x| x & 0x7f == 0x7f || (x >> 8) & 0x7f == 0x7f),
+                Ty::Bf16 => row.iter().copied().any(nf),
+                Ty::F32 => row.iter().skip(1).step_by(2).copied().any(nf),
+            }
+        }
+        // positions as ranges, a gap of one row's positions or less inside one
+        fn ranges(ps: &[usize], step: usize) -> String {
+            let mut out: Vec<(usize, usize)> = vec![];
+            for &p in ps {
+                match out.last_mut() {
+                    Some(r) if p <= r.1 + step => r.1 = p,
+                    _ => out.push((p, p)),
+                }
+            }
+            let shown: Vec<String> = out.iter().take(6).map(|&(a, b)| if a == b { format!("{a}") } else { format!("{a}-{b}") }).collect();
+            let more = if out.len() > 6 { format!(" and {} more ranges", out.len() - 6) } else { String::new() };
+            format!("{}{more}", shown.join(", "))
+        }
+        const KEEP: usize = 4096; // positions listed a cache (the count is every one)
+        const BLOCK: usize = 8192; // rows a download
+        self.st.synchronize()?;
+        let p = self.lane_pos(lane);
+        let h = self.cfg.hidden;
+        let mut hv = vec![0u16; h];
+        self.act.hlast.download_async(lane * h, &mut hv, &self.st)?;
+        self.st.synchronize()?;
+        let hbad = hv.iter().filter(|&&x| x & 0x7f80 == 0x7f80).count();
+        let mtp = self.cfg.mtp.then(|| self.cfg.mtp_layer());
+        let (mut layers, mut found) = (0usize, vec![]);
+        let mut buf: Vec<u16> = vec![];
+        for (l, kv) in self.kv.iter().enumerate() {
+            let Some(kv) = kv.as_ref() else { continue };
+            layers += 1;
+            // this rank's positions of the lane: every one, or a split layer's j * world + rank
+            let (stride, off) = if kv.split { (self.world, self.rank) } else { (1, 0) };
+            let npos = if p > off { (p - off).div_ceil(stride) } else { 0 };
+            let mut caches: Vec<(&str, KvBuf, Ty)> = vec![("latent", kv.cq, Ty::Fp8), ("latent scale", kv.cs, Ty::F32)];
+            caches.extend(kv.cr.map(|c| ("rope key", c, Ty::Bf16)));
+            if let (Some(iq), Some(is)) = (kv.iq, kv.is) {
+                caches.push(("index key", iq, Ty::Fp8));
+                caches.push(("index scale", is, Ty::F32));
+            }
+            let mut parts = vec![];
+            for ((name, b, ty), &(rb, ppr)) in caches.into_iter().zip(&kv.rows) {
+                let (w, nrows) = (rb / 2, npos.div_ceil(ppr.max(1)));
+                let base = lane * kv.lane_rows * w;
+                let (mut n, mut at) = (0usize, vec![]);
+                let mut r0 = 0;
+                while r0 < nrows {
+                    let r1 = (r0 + BLOCK).min(nrows);
+                    buf.resize((r1 - r0) * w, 0);
+                    b.download_async(base + r0 * w, &mut buf, &self.st)?;
+                    self.st.synchronize()?;
+                    for (j, row) in buf.chunks_exact(w).enumerate() {
+                        if bad(ty, row) {
+                            n += 1;
+                            if at.len() < KEEP {
+                                at.push((r0 + j) * ppr * stride + off);
+                            }
+                        }
+                    }
+                    r0 = r1;
+                }
+                if n > 0 {
+                    parts.push(format!("{name} {n} of {nrows} rows at {}", ranges(&at, ppr * stride)));
+                }
+            }
+            if !parts.is_empty() {
+                let tag = if mtp == Some(l) { " (MTP)" } else { "" };
+                found.push(format!("layer {l}{tag}: {}", parts.join(", ")));
+            }
+        }
+        let hidden = if hbad > 0 { format!("{hbad} of {h} values non-finite") } else { "finite".to_string() };
+        let caches = if found.is_empty() { format!("every one of {layers} layers' caches finite") }
+                     else { format!("{} of {layers} layers non-finite: {}", found.len(), found.join("; ")) };
+        Ok(format!("lane {lane} at {p}: kept hidden {hidden}; {caches}"))
+    }
+
     /// What a prompt that shares `keep` positions with `lane`'s sequence can keep of it: `keep` for
     /// GLM-5.3's positional caches; for GLM-5.3-Flash where KDA's state can go back to - `keep` inside
     /// the lane's last saved pass, else its snapshot at or before `keep`, else 0 (serve's admission).
@@ -3085,6 +3187,12 @@ impl Engine {
                 OP_KEEP_HIDDEN => {
                     let (lane, row) = (r.u32()? as usize, r.u32()? as usize);
                     self.keep_hidden_local(lane, row)?;
+                }
+                OP_NAN_SCAN => {
+                    let lane = r.u32()? as usize;
+                    let t0 = std::time::Instant::now();
+                    let s = self.nan_scan_local(lane)?;
+                    eprintln!("[nan-scan] rank 1 {s} ({:.2} s)", t0.elapsed().as_secs_f64());
                 }
                 OP_SET_POS => {
                     self.select(r.u32()? as usize)?;
