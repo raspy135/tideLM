@@ -589,7 +589,7 @@ __global__ void moe_down_bm16_v2(
 // the same groups in the same order, the same four-chain sum), so the output bits are v2's.
 constexpr int kDownMaxGroups = 96;  // k <= 3072 (V4.1 down k = 2304); larger k stays on v2
 
-template <int R, bool PACKED = false>
+template <int R, bool PACKED = false, bool STREAM = false>
 __global__ void moe_down_bm16_v3(
     const __nv_bfloat16 *__restrict__ h,
     const uint8_t *__restrict__ w2, const uint8_t *__restrict__ s2,
@@ -621,7 +621,7 @@ __global__ void moe_down_bm16_v3(
                 for (int r = 0; r < kPerLane; ++r) {
                     const int g = lane + 32 * r;
                     if (g < groups) {
-                        pw[rr][r] = reinterpret_cast<const uint4 *>(w2_row)[g];
+                        pw[rr][r] = load_w<STREAM>(w2_row, g);
                         scale_s[warp][rr][g] = ue8m0(scale_byte<PACKED>(s2, slot_i, (n0 + rr) * groups + g, n * groups, scale_stride));
                     }
                 }
@@ -1185,7 +1185,7 @@ extern "C" int fp4_moe_cuda_down_v3(
     int rows_per_warp) {
     if (k > (kDownMaxGroups << 5) || (k & 31)) return static_cast<int>(cudaErrorInvalidValue);
 #define FP4_DOWN_V3(R)                                                                          \
-    pdl_launch(moe_down_bm16_v3<R>, dim3(nb, (n + (kWarps * R) - 1) / (kWarps * R)), kThreads, 0,          \
+    pdl_launch(moe_down_bm16_v3<R, false, true>, dim3(nb, (n + (kWarps * R) - 1) / (kWarps * R)), kThreads, 0, \
                           static_cast<cudaStream_t>(stream),                                  \
         static_cast<const __nv_bfloat16 *>(h), static_cast<const uint8_t *>(w2),                 \
         static_cast<const uint8_t *>(s2), static_cast<float *>(y),                               \

@@ -253,6 +253,8 @@ pub fn row_bucket(t: usize) -> usize {
 #[derive(Clone, Copy)]
 pub(crate) enum Wt<'a> {
     Fp8(&'a Fp8),
+    /// Row-aligned view inside a stacked FP8 weight (`w` and `s` already offset).
+    Fp8View { w: *mut c_void, s: *mut c_void, n: usize, k: usize },
     /// bf16 `[n][k]`
     Bf16 { w: *mut c_void, n: usize, k: usize },
 }
@@ -283,6 +285,7 @@ pub(crate) fn gemm(sr: *mut c_void, part: &DeviceBuffer<f32>, x: *mut c_void, ld
         f32_out: bool, ldy: usize) -> Result<()> {
     let (n, k) = match w {
         Wt::Fp8(f) => (f.n, f.k),
+        Wt::Fp8View { n, k, .. } => (n, k),
         Wt::Bf16 { n, k, .. } => (n, k),
     };
     let (yb, yf) = if f32_out { (nul(), y) } else { (y, nul()) };
@@ -293,6 +296,8 @@ pub(crate) fn gemm(sr: *mut c_void, part: &DeviceBuffer<f32>, x: *mut c_void, ld
             match w {
                 Wt::Fp8(f) => ds_mma_fp8(sr, x, ldx as i64, 0, 0, np(&f.w), np(&f.s), f.lds() as i64, m as i32, n as i32,
                                          k as i32, splits as i32, yb, yf, ldy as i64, pp),
+                Wt::Fp8View { w, s, n, k } => ds_mma_fp8(sr, x, ldx as i64, 0, 0, w, s, k.div_ceil(32) as i64, m as i32,
+                                                         n as i32, k as i32, splits as i32, yb, yf, ldy as i64, pp),
                 Wt::Bf16 { w, .. } => ds_mma_bf16(sr, x, ldx as i64, w, m as i32, n as i32, k as i32, splits as i32, yb, yf,
                                                   ldy as i64, pp),
             }
@@ -308,6 +313,8 @@ pub(crate) fn gemm(sr: *mut c_void, part: &DeviceBuffer<f32>, x: *mut c_void, ld
         match w {
             Wt::Fp8(f) => ds_linear_fp8(sr, x, ldx as i64, np(&f.w), np(&f.s), f.lds() as i64, mi, n as i32, k as i32, 1, yb, yf,
                                         ldy as i64, nul()),
+            Wt::Fp8View { w, s, n, k } => ds_linear_fp8(sr, x, ldx as i64, w, s, k.div_ceil(32) as i64, mi, n as i32, k as i32,
+                                                        1, yb, yf, ldy as i64, nul()),
             Wt::Bf16 { w, .. } => ds_linear_bf16(sr, x, ldx as i64, w, mi, n as i32, k as i32, 1, yb, yf, ldy as i64, nul()),
         }
     }, "gemm")
@@ -425,14 +432,15 @@ impl Options {
         Ok(format!("tidelm-pair v3 tp | max_seq {} lanes {} spec {} resident {} graphs {} layers {:?} | keep {:x} \
                     dspark_keep {:x} record {} hot_ring {} pf {} {} vision {} replay {} kv {:?} | exe {:x} | config {:x} | draft vocab {listed:x} | ablit {ablit:?} | env NO_QDQ={:?} ENGRAM_CACHE_MB={:?} \
                     DRAFT_HEAD_FMT={:?} TP_DRAFT={:?} EXPERT_TOPP={:?}/{:?} PREFILL_ROWS={} NO_SPLITK={:?} \
-                    HOT={:?}/{:?}/{:?} PACKED_KV={:?}",
+                    HOT={:?}/{:?}/{:?} PACKED_KV={:?} HEAD_FP8={:?} HC_FUSED={:?}",
                    self.max_seq, self.max_lanes, self.spec, self.resident, self.graphs, self.n_layers, keep_digest,
                    mask(&self.dspark_keep), self.record_demand, self.hot_ring, self.pf_load, self.pf_slots, self.vision, self.swa_replay, self.kv_tokens, fnv(&exe), fnv(&cfg), std::env::var("TIDELM_NO_QDQ").ok(),
                    std::env::var("TIDELM_ENGRAM_CACHE_MB").ok(), std::env::var("TIDELM_DRAFT_HEAD_FMT").ok(),
                    std::env::var("TIDELM_TP_DRAFT").ok(), std::env::var("TIDELM_EXPERT_TOPP").ok(),
                    std::env::var("TIDELM_EXPERT_TOPP_MIN_K").ok(), prefill_rows(), std::env::var("TIDELM_NO_SPLITK").ok(),
                    std::env::var("TIDELM_HOT_MIN").ok(), std::env::var("TIDELM_HOT_MAX").ok(),
-                   std::env::var("TIDELM_HOT_PER_LAYER").ok(), std::env::var("TIDELM_PACKED_KV").ok())
+                   std::env::var("TIDELM_HOT_PER_LAYER").ok(), std::env::var("TIDELM_PACKED_KV").ok(),
+                   std::env::var("TIDELM_DS_HEAD_FP8").ok(), std::env::var("TIDELM_DS_HC_FUSED").ok())
                    .into_bytes())
     }
 }
@@ -734,7 +742,6 @@ struct Act {
     h: DeviceBuffer<u16>,
     pre: DeviceBuffer<f32>,
     apre: DeviceBuffer<f32>,
-    fpre: DeviceBuffer<f32>,
     apost: DeviceBuffer<f32>,
     acomb: DeviceBuffer<f32>,
     fpost: DeviceBuffer<f32>,
@@ -744,7 +751,8 @@ struct Act {
     partial: DeviceBuffer<f32>,
     mma_part: DeviceBuffer<f32>,
     y: DeviceBuffer<u16>,
-    qa: DeviceBuffer<u16>,
+    /// Stacked `[t, q_lora_rank + head_dim]`: `qa` (cols `0..q_lora_rank`) then `kv0` (`q_lora_rank..`).
+    qkv: DeviceBuffer<u16>,
     qr: DeviceBuffer<u16>,
     q: DeviceBuffer<u16>,
     kv0: DeviceBuffer<u16>,
@@ -776,8 +784,8 @@ struct Act {
     route_work: DeviceBuffer<i32>,
     hm: DeviceBuffer<u16>,
     parts: DeviceBuffer<f32>,
-    g: DeviceBuffer<u16>,
-    u: DeviceBuffer<u16>,
+    /// Stacked `[t, 2 * il]`: shared gate (`0..il`) then up (`il..2*il`).
+    gu: DeviceBuffer<u16>,
     hs: DeviceBuffer<u16>,
     sh: DeviceBuffer<u16>,
     moe_out: DeviceBuffer<u16>,
@@ -1256,12 +1264,28 @@ struct LaneSnap {
     floor: i32,
 }
 
+/// Backbone lm_head on the device: either 32x32 block-scaled FP8 (default, TIDELM_DS_HEAD_FP8=1,
+/// half the bytes and ~2x faster verify GEMV) or exact BF16 (TIDELM_DS_HEAD_FP8=0).
+enum HeadW {
+    Bf16 { w: DeviceBuffer<u16>, n: usize },
+    Fp8(Fp8),
+}
+
+impl HeadW {
+    fn rows(&self) -> usize {
+        match self {
+            HeadW::Bf16 { n, .. } => *n,
+            HeadW::Fp8(f) => f.n,
+        }
+    }
+}
+
 /// Everything the resident mode keeps on the device besides the per-step activations.
 struct Resident {
     /// lent out (taken) for the duration of each block
     layers: Vec<Option<Layer>>,
     embed: DeviceBuffer<u16>,
-    head: DeviceBuffer<u16>,
+    head: HeadW,
     /// the drafter's FP8 copy of the head (DSV41_DRAFT_HEAD_FMT=fp8) over this rank's run of
     /// the draft vocabulary: half the bytes of the draft's largest read, and fewer rows with a
     /// listed vocabulary or a split drafter; verification keeps the bf16 head, so outputs are
@@ -1460,6 +1484,19 @@ pub struct Engine {
     pf_fork: Event,
     pf_join: Event,
     pf_open: std::cell::Cell<bool>,
+    /// side stream overlapping the shared expert (`sh_w13+swiglu` beside router+routed `up`,
+    /// `sh_w2` beside routed `down`) during decode steps (`!eager_step && t <= TMAX`)
+    sh_stream: Stream,
+    sh_fork: Event,
+    sh_join: Event,
+    sh_mma_part: DeviceBuffer<f32>,
+    /// fused 2-launch mHC site (`ds_hc_site`, TIDELM_DS_HC_FUSED=0 turns it off)
+    hc_fused: bool,
+    /// CUDA graphs and pinned host staging for `seed_draft_batch` (avoids per-step synchronize)
+    seed_graphs: HashMap<usize, GraphExec>,
+    seed_sel: PinnedBuffer<i32>,
+    seed_pos: PinnedBuffer<i32>,
+    seed_lane: PinnedBuffer<i32>,
 }
 
 impl Resident {
@@ -1515,16 +1552,34 @@ impl Resident {
             None
         };
         // tensor parallel: the verifier's head is vocab-sharded (DSV41_TP_HEAD); the drafter's
-        // FP8 copy above was made from the whole head, as the drafter runs whole on each rank
-        let head = match opts.tp {
-            Some(tp) => {
+        // FP8 copy above was made from the whole head, as the drafter runs whole on each rank.
+        // TIDELM_DS_HEAD_FP8 (default on): quantize the verifier's local head slice to 32x32
+        // UE8M0 FP8 (halves bytes: 662 -> 342 MB/rank, ~2x faster verify head GEMV).
+        let head_fp8 = std::env::var("TIDELM_DS_HEAD_FP8").as_deref() != Ok("0");
+        let head = match (opts.tp, head_fp8) {
+            (Some(tp), true) => {
+                let (r0, n) = tp.rows(v);
+                let (w, s) = (DeviceBuffer::<u8>::new(n * d)?, DeviceBuffer::<u8>::new(n.div_ceil(32) * d.div_ceil(32))?);
+                ck(unsafe { ds_quant_fp8_block32(stream.raw(), full_head.ptr_at(r0 * d), n as i32, d as i32, np(&w), np(&s)) }, "head fp8 quantization")?;
+                stream.synchronize()?;
+                eprintln!("head: FP8 32x32 ({n} x {d}, {:.0} MB/rank; TIDELM_DS_HEAD_FP8=0 for bf16)", (w.len() + s.len()) as f64 / 1e6);
+                HeadW::Fp8(Fp8 { w, s, n, k: d })
+            }
+            (None, true) => {
+                let (w, s) = (DeviceBuffer::<u8>::new(v * d)?, DeviceBuffer::<u8>::new(v.div_ceil(32) * d.div_ceil(32))?);
+                ck(unsafe { ds_quant_fp8_block32(stream.raw(), np(&full_head), v as i32, d as i32, np(&w), np(&s)) }, "head fp8 quantization")?;
+                stream.synchronize()?;
+                eprintln!("head: FP8 32x32 ({v} x {d}, {:.0} MB; TIDELM_DS_HEAD_FP8=0 for bf16)", (w.len() + s.len()) as f64 / 1e6);
+                HeadW::Fp8(Fp8 { w, s, n: v, k: d })
+            }
+            (Some(tp), false) => {
                 let (r0, n) = tp.rows(v);
                 let local = DeviceBuffer::<u16>::new(n * d)?;
                 local.copy_from(0, &full_head, r0 * d, n * d, stream)?;
                 stream.synchronize()?;
-                local
+                HeadW::Bf16 { w: local, n }
             }
-            None => full_head,
+            (None, false) => HeadW::Bf16 { w: full_head, n: v },
         };
         let t_head = t0.elapsed().as_secs_f64();
         // the drafter's experts split like the backbone's under a split drafter, whole otherwise
@@ -1597,7 +1652,7 @@ impl Engine {
                 for k in 0..cfg.n_mtp_layers {
                     blocks.push(Layer::load_mtp(&mut ld, &cfg, k, draft_tp)?);
                 }
-                let w = DsparkW::load(&mut ld, &cfg)?;
+                let w = DsparkW::load(&mut ld, &cfg, draft_tp)?;
                 let noise_row = DeviceBuffer::<u16>::new(d)?;
                 let id = cfg.dspark_noise_token_id as usize;
                 ld.read_into("embed.weight", id * d * 2, (id + 1) * d * 2, noise_row.raw())?;
@@ -1688,7 +1743,6 @@ impl Engine {
             h: a(t * hc * d)?,
             pre: f(t * hc)?,
             apre: f(t * hc)?,
-            fpre: f(t * hc)?,
             apost: f(t * hc)?,
             acomb: f(t * hc * hc)?,
             fpost: f(t * hc)?,
@@ -1698,7 +1752,7 @@ impl Engine {
             partial: f(HC_SPLITS * t * cfg.hc_mix_width())?,
             mma_part: f(MMA_PART)?,
             y: a(t * d)?,
-            qa: a(t * cfg.q_lora_rank)?,
+            qkv: a(t * (cfg.q_lora_rank + hd))?,
             qr: a(t * cfg.q_lora_rank)?,
             q: a(t * hdq)?,
             kv0: a(t * hd)?,
@@ -1727,8 +1781,7 @@ impl Engine {
             route_work: i(3 * (route_slots + 1))?,
             hm: a(p * cfg.moe_inter_dim)?,
             parts: f(p * d)?,
-            g: a(t * cfg.moe_inter_dim)?,
-            u: a(t * cfg.moe_inter_dim)?,
+            gu: a(t * 2 * cfg.moe_inter_dim)?,
             hs: a(t * cfg.moe_inter_dim)?,
             sh: a(t * d)?,
             moe_out: a(t * d)?,
@@ -2003,6 +2056,7 @@ impl Engine {
         unsafe {
             ds_set_pdl(pdl as i32);
             fp4::fp4_moe_cuda_set_pdl(pdl as i32);
+            tidelm_comm::roce::set_pdl(pdl);
         }
         Ok(Engine {
             arena: Arena::new(ARENA_SLOTS + 1, None)?,
@@ -2095,6 +2149,15 @@ impl Engine {
             pf_fork: Event::new()?,
             pf_join: Event::new()?,
             pf_open: std::cell::Cell::new(false),
+            sh_stream: Stream::new()?,
+            sh_fork: Event::new()?,
+            sh_join: Event::new()?,
+            sh_mma_part: f(512 * 1024)?,
+            hc_fused: std::env::var("TIDELM_DS_HC_FUSED").as_deref() != Ok("0"),
+            seed_graphs: HashMap::new(),
+            seed_sel: PinnedBuffer::zeroed(t)?,
+            seed_pos: PinnedBuffer::zeroed(t)?,
+            seed_lane: PinnedBuffer::zeroed(t)?,
             pf_loads,
         })
     }
@@ -3995,9 +4058,20 @@ impl Engine {
             self.begin_replay(shape)?;
         }
         let cols = self.hash.layout.n_hash_cols();
+        let mut pending_post = false;
+        let flush_post = |pending: &mut bool, st: &Stream, a: &Act| -> Result<()> {
+            if *pending {
+                ck(unsafe {
+                    ds_hc_post(st.raw(), np(&a.moe_out), np(&a.h), np(&a.fpost), np(&a.fcomb), np(&a.h), t as i32, d as i32)
+                }, "ffn hc_post (flush)")?;
+                *pending = false;
+            }
+            Ok(())
+        };
         for l in l0..l1 {
             // a step's prompt rows leave the replay their state entering the replay layer
             if self.swa_replay && l == rl && shape.prompt && shape.stage != Stage::Replay {
+                flush_post(&mut pending_post, &self.stream, &self.act)?;
                 let (sr, a) = (self.stream.raw(), &self.act);
                 ck(unsafe { ds_scatter_rows_u16(sr, np(&a.h), np(&self.rep_idx), np(&self.rep_h), t as i32, (hc * d) as i32) }, "replay keep")?;
                 ck(unsafe { ds_scatter_rows_u16(sr, np(&a.pre), np(&self.rep_idx), np(&self.rep_pre), t as i32, (hc * 2) as i32) }, "replay keep mixes")?;
@@ -4013,12 +4087,13 @@ impl Engine {
             };
             self.times.weights_s += t0.elapsed().as_secs_f64();
             self.pf_next = match self.resident.as_ref().and_then(|r| r.layers.get(l + 1)).and_then(|x| x.as_ref()) {
-                Some(nw) => L2Prefetch::ranges(span(&nw.hc_attn_fn, usize::MAX), span(&nw.wq_a.w, PF_QA)),
+                Some(nw) => L2Prefetch::ranges(span(&nw.hc_attn_fn, usize::MAX), span(&nw.wqkv.w, PF_QA)),
                 None => L2Prefetch::NONE,
             };
             let tc = Instant::now();
             let res = (|| -> Result<()> {
                 if let Some(e) = &w.engram {
+                    flush_post(&mut pending_post, &self.stream, &self.act)?;
                     let sr = self.stream.raw();
                     let li = cfg.engram_layer_ids.iter().position(|&x| x == l).unwrap();
                     let a = &self.act;
@@ -4038,13 +4113,14 @@ impl Engine {
                 }
                 // the DSpark main hidden reads the attention INPUT of its target layers
                 if let Some(ti) = cfg.dspark_target_layer_ids.iter().position(|&x| x == l) {
+                    flush_post(&mut pending_post, &self.stream, &self.act)?;
                     let ld_main = cfg.dspark_target_layer_ids.len() * d;
                     ck(unsafe {
                         ds_hc_mean(self.stream.raw(), np(&self.act.h), self.act.main_h.ptr_at(ti * d), ld_main as i64,
                                    t as i32, d as i32, hc as i32)
                     }, "main hidden")?;
                 }
-                self.block(&w, Ctx::Main { l, c1: shape.c1, c2: shape.c2 }, t)
+                self.block(&w, Ctx::Main { l, c1: shape.c1, c2: shape.c2 }, t, &mut pending_post)
             })();
             match self.resident.as_mut() {
                 Some(r) => r.layers[l] = Some(w),
@@ -4057,12 +4133,14 @@ impl Engine {
             res?;
             self.times.compute_s += tc.elapsed().as_secs_f64();
             if let (Some(dir), false) = (&self.dump_dir, capturing) {
+                flush_post(&mut pending_post, &self.stream, &self.act)?;
                 let mut hb = vec![0u16; self.live_rows * hc * d];
                 self.act.h.download_async(0, &mut hb, &self.stream)?;
                 self.stream.synchronize()?;
                 dump_bf16(&dir.join(format!("h{l:02}.f32")), &hb)?;
             }
         }
+        flush_post(&mut pending_post, &self.stream, &self.act)?;
         if l1 == self.n_layers && shape.head > 0 {
             let norm = np(&self.norm);
             self.head_dev(t, Some(shape.head), norm, false)?;
@@ -4167,7 +4245,11 @@ impl Engine {
             None => (np(&a.head_all), t),
         };
         if let Some(res) = &self.resident {
-            let vl = res.head.len() / d;
+            let vl = res.head.rows();
+            let head_wt = match &res.head {
+                HeadW::Bf16 { w, n } => Wt::Bf16 { w: np(w), n: *n, k: d },
+                HeadW::Fp8(f) => Wt::Fp8(f),
+            };
             match (&res.draft_head, draft) {
                 // the draft vocabulary's columns, [rows][draft_cols]; a split drafter's run, gathered
                 (Some(f), true) if f.n == self.draft_cols => gemm(sr, &a.mma_part, x, d, Wt::Fp8(f), rows, np(&a.logits), false, f.n)?,
@@ -4175,10 +4257,10 @@ impl Engine {
                     gemm(sr, &a.mma_part, x, d, Wt::Fp8(f), rows, np(&a.tp_logits), false, f.n)?;
                     self.tp_gather(np(&a.tp_logits), rows, f.n, np(&a.logits))?;
                 }
-                _ if vl == v => gemm(sr, &a.mma_part, x, d, Wt::Bf16 { w: np(&res.head), n: v, k: d }, rows, np(&a.logits), false, v)?,
+                _ if vl == v => gemm(sr, &a.mma_part, x, d, head_wt, rows, np(&a.logits), false, v)?,
                 // tensor parallel: this rank's vocabulary rows, gathered into whole rows
                 _ => {
-                    gemm(sr, &a.mma_part, x, d, Wt::Bf16 { w: np(&res.head), n: vl, k: d }, rows, np(&a.tp_logits), false, vl)?;
+                    gemm(sr, &a.mma_part, x, d, head_wt, rows, np(&a.tp_logits), false, vl)?;
                     self.tp_gather(np(&a.tp_logits), rows, vl, np(&a.logits))?;
                 }
             }
@@ -4238,21 +4320,61 @@ impl Engine {
         if m == 0 {
             return Ok(());
         }
+        let _ = ds;
+        self.eager_step = m > TMAX;
+        self.seed_sel[..m].copy_from_slice(&sel);
+        self.seed_pos[..m].copy_from_slice(&pos);
+        self.seed_lane[..m].copy_from_slice(&lane);
+        {
+            let st = &self.stream;
+            let a = &self.act;
+            a.sel.upload_async(0, &self.seed_sel[..m], st)?;
+            a.pos.upload_async(0, &self.seed_pos[..m], st)?;
+            a.lane.upload_async(0, &self.seed_lane[..m], st)?;
+        }
+        if self.use_graphs && m <= TMAX {
+            if !self.seed_graphs.contains_key(&m) {
+                self.stream.begin_capture()?;
+                let rec = self.seed_dev(m);
+                let graph = self.stream.end_capture();
+                rec?;
+                self.seed_graphs.insert(m, graph?);
+                self.graph_captures += 1;
+            } else {
+                self.graph_replays += 1;
+            }
+            self.seed_graphs[&m].launch(&self.stream)?;
+        } else {
+            self.seed_dev(m)?;
+        }
+        Ok(())
+    }
+
+    fn seed_dev(&self, m: usize) -> Result<()> {
+        let Some(ds) = &self.dspark else { return Err("seed_draft needs the drafter (spec)".into()) };
         let cfg = &self.cfg;
         let (d, hd, rd) = (cfg.dim, cfg.head_dim, cfg.rope_head_dim);
-        let st = &self.stream;
-        let sr = st.raw();
+        let sr = self.stream.raw();
         let a = &self.act;
         let mi = m as i32;
-        a.sel.upload_async(0, &sel, st)?;
-        a.pos.upload_async(0, &pos, st)?;
-        a.lane.upload_async(0, &lane, st)?;
         let k_main = cfg.dspark_target_layer_ids.len() * d;
         ck(unsafe { ds_gather_rows_u16(sr, np(&a.main_h), np(&a.sel), np(&a.main_g), mi, k_main as i32) }, "seed rows")?;
-        gemm(sr, &a.mma_part, np(&a.main_g), k_main, Wt::Fp8(&ds.w.main_proj), m, np(&a.y), false, d)?;
+        if ds.w.main_proj.n == d {
+            gemm(sr, &a.mma_part, np(&a.main_g), k_main, Wt::Fp8(&ds.w.main_proj), m, np(&a.y), false, d)?;
+        } else {
+            gemm(sr, &a.mma_part, np(&a.main_g), k_main, Wt::Fp8(&ds.w.main_proj), m, np(&a.attn_local), false, ds.w.main_proj.n)?;
+            self.tp_gather(np(&a.attn_local), m, ds.w.main_proj.n, np(&a.y))?;
+        }
         ck(unsafe { ds_rmsnorm(sr, np(&a.y), d as i64, np(&ds.w.main_norm), np(&a.main_x), d as i64, mi, d as i32, cfg.norm_eps) }, "main_norm")?;
+        let qr = cfg.q_lora_rank;
         for (k, blk) in ds.blocks.iter().enumerate() {
-            gemm(sr, &a.mma_part, np(&a.main_x), d, Wt::Fp8(&blk.wkv), m, np(&a.kv0), false, hd)?;
+            let wkv = Wt::Fp8View {
+                w: blk.wqkv.w.ptr_at(qr * d),
+                s: blk.wqkv.s.ptr_at((qr / 32) * blk.wqkv.lds()),
+                n: hd,
+                k: d,
+            };
+            gemm(sr, &a.mma_part, np(&a.main_x), d, wkv, m, np(&a.kv0), false, hd)?;
             ck(unsafe { ds_rmsnorm(sr, np(&a.kv0), hd as i64, np(&blk.kv_norm), np(&a.kv), hd as i64, mi, hd as i32, cfg.norm_eps) }, "draft seed kv_norm")?;
             ck(unsafe { ds_rope(sr, np(&a.kv), hd as i64, mi, 1, hd as i64, (hd - rd) as i32, rd as i32, np(&a.pos), np(&self.rope_w), 0) }, "draft seed rope")?;
             ck(unsafe {
@@ -4260,7 +4382,6 @@ impl Engine {
                                 np(&a.lane), (self.ring * hd) as i64)
             }, "draft seed ring")?;
         }
-        st.synchronize()?;
         Ok(())
     }
 
@@ -4423,12 +4544,20 @@ impl Engine {
         let cfg = self.cfg.clone();
         let b = cfg.dspark_block_size;
         let rows = n * b;
+        self.eager_step = false;
         self.embed_dev(rows)?;
         let blocks = std::mem::take(&mut self.dspark.as_mut().unwrap().blocks);
+        let mut pending_post = false;
         let res = (|| -> Result<()> {
             for (k, w) in blocks.iter().enumerate() {
                 self.pf_next = L2Prefetch::NONE;
-                self.block(w, Ctx::Draft { k }, rows)?;
+                self.block(w, Ctx::Draft { k }, rows, &mut pending_post)?;
+            }
+            if pending_post {
+                let a = &self.act;
+                ck(unsafe {
+                    ds_hc_post(self.stream.raw(), np(&a.moe_out), np(&a.h), np(&a.fpost), np(&a.fcomb), np(&a.h), rows as i32, cfg.dim as i32)
+                }, "draft hc_post (flush)")?;
             }
             Ok(())
         })();
@@ -4510,36 +4639,59 @@ impl Engine {
         }, "hc sinkhorn")
     }
 
-    fn block(&mut self, w: &Layer, ctx: Ctx, t: usize) -> Result<()> {
+    fn block(&mut self, w: &Layer, ctx: Ctx, t: usize, pending_post: &mut bool) -> Result<()> {
         let (d, hc) = (self.cfg.dim, self.cfg.hc_mult);
         let sr = self.stream.raw();
         let eps = self.cfg.norm_eps;
+        let fused = self.hc_fused && t <= 16 && d == 5120 && hc == 4;
         // attention site
-        self.hc_mixes(&w.hc_attn_fn, &w.hc_attn_base, &w.hc_attn_scale, t, &self.act.apre, &self.act.apost, &self.act.acomb)?;
-        {
+        if fused {
+            let a = &self.act;
+            let y_in = if *pending_post { np(&a.moe_out) } else { nul() };
+            ck(unsafe {
+                ds_hc_site(sr, y_in, np(&a.h), np(&a.fpost), np(&a.fcomb), np(&w.hc_attn_fn),
+                           self.cfg.hc_mix_width() as i32, d as i32, hc as i32, HC_SPLITS as i32, np(&a.partial),
+                           np(&w.hc_attn_scale), np(&w.hc_attn_base), self.cfg.hc_sinkhorn_iters as i32, self.cfg.hc_eps,
+                           np(&a.pre), np(&a.apre), np(&a.apost), np(&a.acomb), np(&w.attn_norm), np(&a.y), t as i32, eps)
+            }, "attn hc_site")?;
+            *pending_post = false;
+        } else {
+            if *pending_post {
+                let a = &self.act;
+                ck(unsafe { ds_hc_post(sr, np(&a.moe_out), np(&a.h), np(&a.fpost), np(&a.fcomb), np(&a.h), t as i32, d as i32) }, "attn pending hc_post")?;
+                *pending_post = false;
+            }
+            self.hc_mixes(&w.hc_attn_fn, &w.hc_attn_base, &w.hc_attn_scale, t, &self.act.apre, &self.act.apost, &self.act.acomb)?;
             let a = &self.act;
             ck(unsafe { ds_hc_pre_norm(sr, np(&a.h), np(&a.pre), np(&w.attn_norm), np(&a.y), t as i32, d as i32, hc as i32, eps) }, "attn hc_pre")?;
         }
         self.attention(w, ctx, t)?;
-        {
+        // ffn site: closes attn_out, computes mixes writing `a.pre` directly for the next layer
+        // (eliminating the per-layer fpre -> pre D2D copy), and runs hc_pre_norm with `a.apre`.
+        if fused {
             let a = &self.act;
-            ck(unsafe { ds_hc_post(sr, np(&a.attn_out), np(&a.h), np(&a.apost), np(&a.acomb), np(&a.h), t as i32, d as i32) }, "attn hc_post")?;
-        }
-        // ffn site: mixes of the post-attention stream, hc_pre with the attention site's pre
-        self.hc_mixes(&w.hc_ffn_fn, &w.hc_ffn_base, &w.hc_ffn_scale, t, &self.act.fpre, &self.act.fpost, &self.act.fcomb)?;
-        {
+            ck(unsafe {
+                ds_hc_site(sr, np(&a.attn_out), np(&a.h), np(&a.apost), np(&a.acomb), np(&w.hc_ffn_fn),
+                           self.cfg.hc_mix_width() as i32, d as i32, hc as i32, HC_SPLITS as i32, np(&a.partial),
+                           np(&w.hc_ffn_scale), np(&w.hc_ffn_base), self.cfg.hc_sinkhorn_iters as i32, self.cfg.hc_eps,
+                           np(&a.apre), np(&a.pre), np(&a.fpost), np(&a.fcomb), np(&w.ffn_norm), np(&a.y), t as i32, eps)
+            }, "ffn hc_site")?;
+        } else {
+            {
+                let a = &self.act;
+                ck(unsafe { ds_hc_post(sr, np(&a.attn_out), np(&a.h), np(&a.apost), np(&a.acomb), np(&a.h), t as i32, d as i32) }, "attn hc_post")?;
+            }
+            self.hc_mixes(&w.hc_ffn_fn, &w.hc_ffn_base, &w.hc_ffn_scale, t, &self.act.pre, &self.act.fpost, &self.act.fcomb)?;
             let a = &self.act;
             ck(unsafe { ds_hc_pre_norm(sr, np(&a.h), np(&a.apre), np(&w.ffn_norm), np(&a.y), t as i32, d as i32, hc as i32, eps) }, "ffn hc_pre")?;
         }
         self.moe(w, t)?;
-        {
+        if fused {
+            *pending_post = true;
+        } else {
             let a = &self.act;
             ck(unsafe { ds_hc_post(sr, np(&a.moe_out), np(&a.h), np(&a.fpost), np(&a.fcomb), np(&a.h), t as i32, d as i32) }, "ffn hc_post")?;
         }
-        // the next layer's attention mixes the stream with this layer's ffn pre. A copy, not a
-        // buffer swap: a swap would change which pointer each layer reads from step to step,
-        // and a captured graph bakes the pointers in.
-        self.act.pre.copy_from(0, &self.act.fpre, 0, t * hc, &self.stream)?;
         Ok(())
     }
 
@@ -4565,12 +4717,12 @@ impl Engine {
             let table = if ratio > 0 { &self.rope_c } else { &self.rope_w };
             let a = &self.act;
             let part = &a.mma_part;
-            gemm(sr, part, np(&a.y), d, Wt::Fp8(&w.wq_a), t, np(&a.qa), false, cfg.q_lora_rank)?;
-            ck(unsafe { ds_rmsnorm(sr, np(&a.qa), cfg.q_lora_rank as i64, np(&w.q_norm), np(&a.qr), cfg.q_lora_rank as i64, ti, cfg.q_lora_rank as i32, cfg.norm_eps) }, "q_norm")?;
+            let qkv_ld = cfg.q_lora_rank + hd;
+            gemm(sr, part, np(&a.y), d, Wt::Fp8(&w.wqkv), t, np(&a.qkv), false, qkv_ld)?;
+            ck(unsafe { ds_rmsnorm(sr, np(&a.qkv), qkv_ld as i64, np(&w.q_norm), np(&a.qr), cfg.q_lora_rank as i64, ti, cfg.q_lora_rank as i32, cfg.norm_eps) }, "q_norm")?;
             gemm(sr, part, np(&a.qr), cfg.q_lora_rank, Wt::Fp8(&w.wq_b), t, np(&a.q), false, h * hd)?;
             ck(unsafe { ds_rope(sr, np(&a.q), (h * hd) as i64, ti, h as i32, hd as i64, (hd - rd) as i32, rd as i32, np(&a.pos), np(table), 0) }, "q rope")?;
-            gemm(sr, part, np(&a.y), d, Wt::Fp8(&w.wkv), t, np(&a.kv0), false, hd)?;
-            ck(unsafe { ds_rmsnorm(sr, np(&a.kv0), hd as i64, np(&w.kv_norm), np(&a.kv), hd as i64, ti, hd as i32, cfg.norm_eps) }, "kv_norm")?;
+            ck(unsafe { ds_rmsnorm(sr, a.qkv.ptr_at(cfg.q_lora_rank), qkv_ld as i64, np(&w.kv_norm), np(&a.kv), hd as i64, ti, hd as i32, cfg.norm_eps) }, "kv_norm")?;
             ck(unsafe { ds_rope(sr, np(&a.kv), hd as i64, ti, 1, hd as i64, (hd - rd) as i32, rd as i32, np(&a.pos), np(table), 0) }, "kv rope")?;
             match ctx {
                 Ctx::Main { l, .. } => ck(unsafe {
@@ -4860,6 +5012,29 @@ impl Engine {
         let p = t * k;
         let index = |pre: &str| w.prefix.strip_prefix(pre).and_then(|r| r.trim_end_matches('.').parse::<usize>().ok());
         let (layer, block) = (index("layers."), index("mtp."));
+        let sh_overlapped = self.resident.as_ref().is_some_and(|res| {
+            let ar = match (layer, block) {
+                (Some(_), _) => Some(&res.experts.arena),
+                (_, Some(_)) => res.dspark_experts.as_ref().map(|x| &x.arena),
+                _ => None,
+            };
+            ar.is_some_and(|a| a.inter < cfg.moe_inter_dim)
+        }) && !self.eager_step && t <= TMAX;
+        if sh_overlapped {
+            // Overlap shared expert gate+up + SwiGLU on sh_stream while the main stream runs
+            // router + top-k + routing + routed up (disjoint writes: hcat[0..t*il] vs hcat[t*il..]).
+            self.sh_fork.record(&self.stream)?;
+            self.sh_stream.wait_event(&self.sh_fork)?;
+            let sh_sr = self.sh_stream.raw();
+            let il = w.sh_w13.n / 2;
+            let a = &self.act;
+            gemm(sh_sr, &self.sh_mma_part, np(&a.y), d, Wt::Fp8(&w.sh_w13), t, np(&a.gu), false, 2 * il)?;
+            ck(unsafe {
+                ds_swiglu(sh_sr, np(&a.gu), (2 * il) as i64, a.gu.ptr_at(il), (2 * il) as i64,
+                          np(&a.hcat), il as i64, ti, il as i32, cfg.swiglu_limit)
+            }, "shared swiglu (tp, side)")?;
+            self.sh_join.record(&self.sh_stream)?;
+        }
         gemm(sr, &self.act.mma_part, np(&self.act.y), d, Wt::Bf16 { w: np(&w.gate_w), n: e, k: d }, t, np(&self.act.z), true, e)?;
         // prefill loads (crate::pfload): an eager step's backbone layer, never beside the hot ring's
         // marks (a decode step's, which is never eager)
@@ -4936,7 +5111,7 @@ impl Engine {
             ck(unsafe { ds_lut_slots(sr, np(&a.idx), set.lut.ptr_at(bi * (e + 1)), p as i32, np(&a.keys), live) }, "lut slots")?;
             let blocks = route(sr, a, p, k, set.null_slot as usize + 1, e + 1, self.eager_step && t >= PREFILL_MOE_ROWS)?;
             let r = if ar.inter < cfg.moe_inter_dim {
-                self.moe_tp(w, ar, t, k, set.null_slot, blocks)
+                self.moe_tp(w, ar, t, k, set.null_slot, blocks, sh_overlapped)
             } else {
                 match self.routed_experts(ar, t, k, set.null_slot, blocks) {
                     Ok(()) => self.shared_and_combine(w, t),
@@ -5034,11 +5209,19 @@ impl Engine {
                                     np(&a.block_slot), np(&a.block_route), d as i64, inter as i64, cfg.swiglu_limit,
                                     k as i32, inter as i32, d as i32, p, null_slot)
         }, "moe up")?;
-        ck(unsafe {
-            fp4::fp4_moe_cuda_down_v2(sr, np(&a.hm), np(&ar.w2), np(&ar.s2), np(&a.parts), np(&a.block_slot),
-                                      np(&a.block_pair), inter as i64, d as i64, k as i32, d as i32, inter as i32, ti, p,
-                                      null_slot, 0, 1)
-        }, "moe down")
+        if inter <= 3072 {
+            ck(unsafe {
+                fp4::fp4_moe_cuda_down_v3(sr, np(&a.hm), np(&ar.w2), np(&ar.s2), np(&a.parts), np(&a.block_slot),
+                                          np(&a.block_pair), inter as i64, d as i64, k as i32, d as i32, inter as i32, ti, p,
+                                          null_slot, 0, 1, 2)
+            }, "moe down")
+        } else {
+            ck(unsafe {
+                fp4::fp4_moe_cuda_down_v2(sr, np(&a.hm), np(&ar.w2), np(&ar.s2), np(&a.parts), np(&a.block_slot),
+                                          np(&a.block_pair), inter as i64, d as i64, k as i32, d as i32, inter as i32, ti, p,
+                                          null_slot, 0, 1)
+            }, "moe down")
+        }
     }
 
     /// The shared expert and the one-box combine (model.py::moe's tail).
@@ -5049,9 +5232,8 @@ impl Engine {
         let ti = t as i32;
         let a = &self.act;
         let part = &a.mma_part;
-        gemm(sr, part, np(&a.y), d, Wt::Fp8(&w.sh_w1), t, np(&a.g), false, inter)?;
-        gemm(sr, part, np(&a.y), d, Wt::Fp8(&w.sh_w3), t, np(&a.u), false, inter)?;
-        ck(unsafe { ds_swiglu(sr, np(&a.g), inter as i64, np(&a.u), inter as i64, np(&a.hs), inter as i64, ti, inter as i32, cfg.swiglu_limit) }, "shared swiglu")?;
+        gemm(sr, part, np(&a.y), d, Wt::Fp8(&w.sh_w13), t, np(&a.gu), false, 2 * inter)?;
+        ck(unsafe { ds_swiglu(sr, np(&a.gu), (2 * inter) as i64, a.gu.ptr_at(inter), (2 * inter) as i64, np(&a.hs), inter as i64, ti, inter as i32, cfg.swiglu_limit) }, "shared swiglu")?;
         gemm(sr, part, np(&a.hs), inter, Wt::Fp8(&w.sh_w2), t, np(&a.sh), false, d)?;
         ck(unsafe { ds_moe_combine(sr, np(&a.parts), k as i32, ti, np(&a.sh), np(&a.moe_out), d as i32) }, "moe combine")
     }
@@ -5061,7 +5243,8 @@ impl Engine {
     /// behind each other: shared rows, then the pairs), one gather makes them whole, then its
     /// half of every output row, and a second gather the layer's output. Each element is the
     /// one-box dot product: no partial sums cross the pair.
-    fn moe_tp(&self, w: &Layer, ar: &Arena, t: usize, k: usize, null_slot: i32, b: Blocks) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn moe_tp(&self, w: &Layer, ar: &Arena, t: usize, k: usize, null_slot: i32, b: Blocks, sh_overlapped: bool) -> Result<()> {
         let cfg = &self.cfg;
         let sr = self.stream.raw();
         let a = &self.act;
@@ -5088,11 +5271,23 @@ impl Engine {
                                         k as i32, il as i32, d as i32, pi, null_slot)
             }, "moe up (tp)")?;
         }
-        gemm(sr, part, np(&a.y), d, Wt::Fp8(&w.sh_w1), t, np(&a.g), false, il)?;
-        gemm(sr, part, np(&a.y), d, Wt::Fp8(&w.sh_w3), t, np(&a.u), false, il)?;
-        ck(unsafe { ds_swiglu(sr, np(&a.g), il as i64, np(&a.u), il as i64, np(&a.hcat), il as i64, ti, il as i32, cfg.swiglu_limit) }, "shared swiglu (tp)")?;
+        if sh_overlapped {
+            self.stream.wait_event(&self.sh_join)?;
+        } else {
+            gemm(sr, part, np(&a.y), d, Wt::Fp8(&w.sh_w13), t, np(&a.gu), false, 2 * il)?;
+            ck(unsafe {
+                ds_swiglu(sr, np(&a.gu), (2 * il) as i64, a.gu.ptr_at(il), (2 * il) as i64, np(&a.hcat), il as i64, ti,
+                          il as i32, cfg.swiglu_limit)
+            }, "shared swiglu (tp)")?;
+        }
         self.tp_gather(np(&a.hcat), t + p, il, np(&a.hcat_full))?;
         let hf = a.hcat_full.ptr_at(t * inter);
+        if sh_overlapped {
+            self.sh_fork.record(&self.stream)?;
+            self.sh_stream.wait_event(&self.sh_fork)?;
+            gemm(self.sh_stream.raw(), &self.sh_mma_part, np(&a.hcat_full), inter, Wt::Fp8(&w.sh_w2), t, np(&a.sh), false, dl)?;
+            self.sh_join.record(&self.sh_stream)?;
+        }
         if b.prefill {
             ck(unsafe {
                 ds_moe_prefill_down(sr, hf, inter as i64, np(&ar.w2), np(&ar.s2), np(&a.parts), dl as i64, np(&a.block_slot),
@@ -5103,13 +5298,22 @@ impl Engine {
                 ds_moe_down_mma(sr, hf, inter as i64, np(&ar.w2), np(&ar.s2), np(&a.parts), dl as i64, np(&a.block_slot),
                                 np(&a.block_pair), b.nb, dl as i32, inter as i32, k as i32, ti, null_slot, 0, 1, b.bm)
             }, "moe down (mma, tp)")?;
+        } else if inter <= 3072 {
+            ck(unsafe {
+                fp4::fp4_moe_cuda_down_v3(sr, hf, np(&ar.w2), np(&ar.s2), np(&a.parts), np(&a.block_slot), np(&a.block_pair),
+                                          inter as i64, dl as i64, k as i32, dl as i32, inter as i32, ti, pi, null_slot, 0, 1, 2)
+            }, "moe down (tp)")?;
         } else {
             ck(unsafe {
                 fp4::fp4_moe_cuda_down_v2(sr, hf, np(&ar.w2), np(&ar.s2), np(&a.parts), np(&a.block_slot), np(&a.block_pair),
                                           inter as i64, dl as i64, k as i32, dl as i32, inter as i32, ti, pi, null_slot, 0, 1)
             }, "moe down (tp)")?;
         }
-        gemm(sr, part, np(&a.hcat_full), inter, Wt::Fp8(&w.sh_w2), t, np(&a.sh), false, dl)?;
+        if sh_overlapped {
+            self.stream.wait_event(&self.sh_join)?;
+        } else {
+            gemm(sr, part, np(&a.hcat_full), inter, Wt::Fp8(&w.sh_w2), t, np(&a.sh), false, dl)?;
+        }
         ck(unsafe { ds_moe_combine(sr, np(&a.parts), k as i32, ti, np(&a.sh), np(&a.moe_local), dl as i32) }, "moe combine (tp)")?;
         self.side_prefetch(&self.pf_next)?;
         self.tp_gather(np(&a.moe_local), t, dl, np(&a.moe_out))
@@ -5155,9 +5359,9 @@ impl Engine {
         let nbytes = m * n * 2;
         if self.eager_step && nbytes > (1 << 20) {
             pair.comm.allgather(local, np(&self.act.tp_scratch), nbytes, &self.stream)?;
+            ck(unsafe { ds_unshard_u16(self.stream.raw(), np(&self.act.tp_scratch), full, m as i32, n as i32, world as i32) }, "unshard")
         } else {
-            pair.roce.gather(local, np(&self.act.tp_scratch), nbytes, &self.stream)?;
+            pair.roce.gather_unshard(local, full, m, n * 2, &self.stream)
         }
-        ck(unsafe { ds_unshard_u16(self.stream.raw(), np(&self.act.tp_scratch), full, m as i32, n as i32, world as i32) }, "unshard")
     }
 }

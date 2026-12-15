@@ -1308,6 +1308,232 @@ __global__ void hc_post_kernel(const __nv_bfloat16* __restrict__ y, const __nv_b
     for (int j = 0; j < HC; ++j) out[((int64_t)m * HC + j) * D + d] = to_bf(o[j]);
 }
 
+// Fused decode mHC site for V4.1's shape (H = 5120, hc = 4, D = 20480, N = 24, 16 K-splits,
+// fp32 fn): collapses previous hc_post + row_rsqrt + linear_f32w + splits_reduce + hc_sinkhorn
+// + hc_pre_norm (6 launches, 3 roundtrips of [M, 20480] h) into 2 launches. Separate `use_pre`
+// (the previous site's pre used for hc_pre_norm) and `out_pre` (this site's new pre) match
+// V4.1's one-site pre_mix lag and let FFN write `act.pre` directly without a D2D copy.
+constexpr int kDsHcH = 5120, kDsHcS = 4, kDsHcD = kDsHcS * kDsHcH, kDsHcN = 24, kDsHcSplits = 16,
+              kDsHcKs = kDsHcD / kDsHcSplits;
+
+__device__ __forceinline__ __nv_bfloat16 ds_hc_post_at(float yv, const float* r, const float* cm, const float* pm, int j) {
+    float mixed = cm[0 * kDsHcS + j] * r[0];
+#pragma unroll
+    for (int i = 1; i < kDsHcS; ++i) mixed = fmaf(cm[i * kDsHcS + j], r[i], mixed);
+    return to_bf(pm[j] * yv + mixed);
+}
+
+__device__ __forceinline__ uint4 ds_hc_stream8(const __nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ h,
+                                               const float* __restrict__ ppost, const float* __restrict__ pcomb, int row,
+                                               int k) {
+    const __nv_bfloat16* hr = h + (int64_t)row * kDsHcD;
+    if (!y) return *reinterpret_cast<const uint4*>(hr + k);
+    const int c = k / kDsHcH, d = k % kDsHcH;
+    float yv[8], r[kDsHcS][8];
+    bf16x8_to_f32(*reinterpret_cast<const uint4*>(y + (int64_t)row * kDsHcH + d), yv);
+#pragma unroll
+    for (int i = 0; i < kDsHcS; ++i) bf16x8_to_f32(*reinterpret_cast<const uint4*>(hr + (int64_t)i * kDsHcH + d), r[i]);
+    const float* cm = pcomb + row * kDsHcS * kDsHcS;
+    const float* pm = ppost + row * kDsHcS;
+    uint32_t o[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const float r0[kDsHcS] = {r[0][2 * e], r[1][2 * e], r[2][2 * e], r[3][2 * e]};
+        const float r1[kDsHcS] = {r[0][2 * e + 1], r[1][2 * e + 1], r[2][2 * e + 1], r[3][2 * e + 1]};
+        const uint32_t lo = __bfloat16_as_ushort(ds_hc_post_at(yv[2 * e], r0, cm, pm, c));
+        const uint32_t hi = __bfloat16_as_ushort(ds_hc_post_at(yv[2 * e + 1], r1, cm, pm, c));
+        o[e] = lo | (hi << 16);
+    }
+    return make_uint4(o[0], o[1], o[2], o[3]);
+}
+
+template <int MT>
+__global__ void __launch_bounds__(256) ds_hc_site_mix_kernel(
+    const __nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ h,
+    const float* __restrict__ ppost, const float* __restrict__ pcomb,
+    const float* __restrict__ fn, int M, float* __restrict__ partial) {
+    pdl_enter();
+    constexpr int V = 4, VW = V * 32, UNR = 4, KC = kDsHcKs;
+    __shared__ __align__(16) __nv_bfloat16 xs[MT][KC];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int n0 = blockIdx.x * 8 + warp, split = blockIdx.y, k_begin = split * KC;
+    const int m_base = blockIdx.z * MT, Mt = min(MT, M - m_base);
+    for (int i = threadIdx.x; i < MT * (KC / 8); i += 256) {
+        const int m = i / (KC / 8), j = (i % (KC / 8)) * 8;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (m < Mt) v = ds_hc_stream8(y, h, ppost, pcomb, m_base + m, k_begin + j);
+        *reinterpret_cast<uint4*>(&xs[m][j]) = v;
+    }
+    __syncthreads();
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.f;
+    for (int kk = 0; kk < KC; kk += VW * UNR) {
+        uint4 raw[UNR];
+#pragma unroll
+        for (int u = 0; u < UNR; ++u) {
+            const int kl = kk + u * VW + lane * V;
+            raw[u] = kl < KC ? *reinterpret_cast<const uint4*>(fn + (int64_t)n0 * kDsHcD + k_begin + kl)
+                             : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int u = 0; u < UNR; ++u) {
+            const int kl = kk + u * VW + lane * V;
+            if (kl >= KC) break;
+            const float wv[4] = {__uint_as_float(raw[u].x), __uint_as_float(raw[u].y),
+                                 __uint_as_float(raw[u].z), __uint_as_float(raw[u].w)};
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                float xv[4];
+                load_x<4>(&xs[m][kl], xv);
+                float p = 0.f;
+#pragma unroll
+                for (int v = 0; v < 4; ++v) p = fmaf(wv[v], xv[v], p);
+                acc[m] = acc[m] + p;
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = warp_sum(acc[m]);
+    if (lane != 0) return;
+#pragma unroll
+    for (int m = 0; m < MT; ++m)
+        if (m < Mt) partial[((int64_t)split * M + m_base + m) * kDsHcN + n0] = acc[m];
+}
+
+__global__ void __launch_bounds__(640) ds_hc_site_close_kernel(
+    const __nv_bfloat16* __restrict__ y, __nv_bfloat16* h,
+    const float* __restrict__ ppost, const float* __restrict__ pcomb,
+    const float* __restrict__ partial, int M,
+    const float* __restrict__ scale, const float* __restrict__ base,
+    int iters, float hc_eps,
+    const float* __restrict__ use_pre,
+    float* __restrict__ out_pre, float* __restrict__ out_post, float* __restrict__ out_comb,
+    const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ xn, float eps) {
+    pdl_enter();
+    constexpr int HC = kDsHcS;
+    constexpr int NW = kDsHcH / 8 / 32;  // 20 warps = 640 threads
+    __shared__ float red_h[32], red_y[32], s_mix[kDsHcN];
+    const int m = blockIdx.x, i = threadIdx.x, warp = i >> 5, lane = i & 31;
+    __nv_bfloat16* hr = h + (int64_t)m * kDsHcD;
+    float pm_use[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) pm_use[c] = use_pre[m * HC + c];
+
+    float hv[HC][8];
+    if (y) {
+        float yv[8], r[HC][8];
+        bf16x8_to_f32(reinterpret_cast<const uint4*>(y + (int64_t)m * kDsHcH)[i], yv);
+#pragma unroll
+        for (int c = 0; c < HC; ++c)
+            bf16x8_to_f32(reinterpret_cast<const uint4*>(hr + (int64_t)c * kDsHcH)[i], r[c]);
+        const float* cm = pcomb + m * HC * HC;
+        const float* pm = ppost + m * HC;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            uint32_t o[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float r0[HC] = {r[0][2 * e], r[1][2 * e], r[2][2 * e], r[3][2 * e]};
+                const float r1[HC] = {r[0][2 * e + 1], r[1][2 * e + 1], r[2][2 * e + 1], r[3][2 * e + 1]};
+                const __nv_bfloat16 b0 = ds_hc_post_at(yv[2 * e], r0, cm, pm, c);
+                const __nv_bfloat16 b1 = ds_hc_post_at(yv[2 * e + 1], r1, cm, pm, c);
+                hv[c][2 * e] = bf(b0);
+                hv[c][2 * e + 1] = bf(b1);
+                o[e] = (uint32_t)__bfloat16_as_ushort(b0) | ((uint32_t)__bfloat16_as_ushort(b1) << 16);
+            }
+            reinterpret_cast<uint4*>(hr + (int64_t)c * kDsHcH)[i] = make_uint4(o[0], o[1], o[2], o[3]);
+        }
+    } else {
+#pragma unroll
+        for (int c = 0; c < HC; ++c)
+            bf16x8_to_f32(reinterpret_cast<const uint4*>(hr + (int64_t)c * kDsHcH)[i], hv[c]);
+    }
+
+    float ss_h = 0.f;
+#pragma unroll
+    for (int c = 0; c < HC; ++c)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) ss_h = fmaf(hv[c][j], hv[c][j], ss_h);
+
+    __nv_bfloat16 vb[8];
+    float ss_y = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float acc = pm_use[0] * hv[0][j];
+#pragma unroll
+        for (int c = 1; c < HC; ++c) acc = fmaf(pm_use[c], hv[c][j], acc);
+        vb[j] = to_bf(acc);
+        const float f = bf(vb[j]);
+        ss_y = fmaf(f, f, ss_y);
+    }
+
+    ss_h = warp_sum(ss_h);
+    ss_y = warp_sum(ss_y);
+    if (lane == 0) {
+        red_h[warp] = ss_h;
+        red_y[warp] = ss_y;
+    }
+    __syncthreads();
+
+    const float total_y = warp_sum(lane < NW ? red_y[lane] : 0.f);
+    const float rs = rsqrtf(total_y * (1.f / (float)kDsHcH) + eps);
+    float wv[8];
+    bf16x8_to_f32(reinterpret_cast<const uint4*>(w)[i], wv);
+    uint32_t out_u32[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const uint32_t lo = __bfloat16_as_ushort(to_bf(wv[2 * e] * (bf(vb[2 * e]) * rs)));
+        const uint32_t hi = __bfloat16_as_ushort(to_bf(wv[2 * e + 1] * (bf(vb[2 * e + 1]) * rs)));
+        out_u32[e] = lo | (hi << 16);
+    }
+    reinterpret_cast<uint4*>(xn + (int64_t)m * kDsHcH)[i] = make_uint4(out_u32[0], out_u32[1], out_u32[2], out_u32[3]);
+
+    if (warp == 0) {
+        const float total_h = warp_sum(lane < NW ? red_h[lane] : 0.f);
+        const float r = rsqrtf(total_h * (1.f / (float)kDsHcD) + eps);
+        if (lane < kDsHcN) {
+            float acc = 0.f;
+            for (int s = 0; s < kDsHcSplits; ++s) acc += partial[((int64_t)s * M + m) * kDsHcN + lane];
+            s_mix[lane] = acc;
+        }
+        __syncwarp();
+        const float* mr = s_mix;
+        if (lane < HC) {
+            out_pre[m * HC + lane] = sigmoidf_(mr[lane] * r * scale[0] + base[lane]) + hc_eps;
+        } else if (lane < 2 * HC) {
+            const int k = lane - HC;
+            out_post[m * HC + k] = 2.f * sigmoidf_(mr[HC + k] * r * scale[1] + base[HC + k]);
+        }
+        const int li = (lane & 15) >> 2, lj = lane & 3;
+        float c = mr[2 * HC + li * HC + lj] * r * scale[2] + base[2 * HC + li * HC + lj];
+        auto row = [&](float v, int k) { return __shfl_sync(0xffffffffu, v, li * 4 + k); };
+        auto col = [&](float v, int k) { return __shfl_sync(0xffffffffu, v, k * 4 + lj); };
+        {
+            float mxr = -INFINITY;
+            for (int k = 0; k < HC; ++k) mxr = fmaxf(mxr, row(c, k));
+            const float e = expf(c - mxr);
+            float sum = 0.f;
+            for (int k = 0; k < HC; ++k) sum += row(e, k);
+            c = e / sum + hc_eps;
+        }
+        {
+            float s = 0.f;
+            for (int k = 0; k < HC; ++k) s += col(c, k);
+            c = c / (s + hc_eps);
+        }
+        for (int it = 0; it < iters - 1; ++it) {
+            float s = 0.f;
+            for (int k = 0; k < HC; ++k) s += row(c, k);
+            c = c / (s + hc_eps);
+            s = 0.f;
+            for (int k = 0; k < HC; ++k) s += col(c, k);
+            c = c / (s + hc_eps);
+        }
+        if (lane < HC * HC) out_comb[(m * HC + li) * HC + lj] = c;
+    }
+}
+
 // ------------------------------------------------------------------ rope
 // v41_ref.apply_rotary on the last `rd` dims of each head: adjacent pairs as complex numbers
 // times freqs_cis[pos] (cos, sin) in fp32, rounded back to bf16; `inverse` uses the conjugate.
@@ -3683,6 +3909,40 @@ int ds_hc_post(void* stream, const void* y, const void* residual, const void* po
     pdl_launch(hc_post_kernel, grid, 256, 0, static_cast<cudaStream_t>(stream),
         static_cast<const __nv_bfloat16*>(y), static_cast<const __nv_bfloat16*>(residual),
         static_cast<const float*>(post), static_cast<const float*>(comb), static_cast<__nv_bfloat16*>(out), D);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_hc_site(void* stream, const void* y, void* h, const void* ppost, const void* pcomb, const void* fn,
+               int n_mix, int H, int hc, int splits, void* partial, const void* scale, const void* base,
+               int iters, float hc_eps, const void* use_pre, void* out_pre, void* out_post, void* out_comb,
+               const void* w, void* xn, int M, float eps) {
+    if (H != kDsHcH || hc != kDsHcS || n_mix != kDsHcN || splits != kDsHcSplits || M < 1 || M > 16)
+        return static_cast<int>(cudaErrorInvalidValue);
+    const int mt = M <= 6 ? M : M <= 8 ? 8 : M <= 12 ? 12 : 16;
+    const dim3 grid(kDsHcN / 8, kDsHcSplits, (M + mt - 1) / mt);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+#define DS_HC_MIX(MT)                                                                                               \
+    pdl_launch(ds_hc_site_mix_kernel<MT>, grid, 256, 0, st, static_cast<const __nv_bfloat16*>(y),                   \
+               static_cast<const __nv_bfloat16*>(h), static_cast<const float*>(ppost),                              \
+               static_cast<const float*>(pcomb), static_cast<const float*>(fn), M, static_cast<float*>(partial))
+    switch (mt) {
+        case 1: DS_HC_MIX(1); break;
+        case 2: DS_HC_MIX(2); break;
+        case 3: DS_HC_MIX(3); break;
+        case 4: DS_HC_MIX(4); break;
+        case 5: DS_HC_MIX(5); break;
+        case 6: DS_HC_MIX(6); break;
+        case 8: DS_HC_MIX(8); break;
+        case 12: DS_HC_MIX(12); break;
+        default: DS_HC_MIX(16);
+    }
+#undef DS_HC_MIX
+    pdl_launch(ds_hc_site_close_kernel, M, kDsHcH / 8, 0, st, static_cast<const __nv_bfloat16*>(y),
+               static_cast<__nv_bfloat16*>(h), static_cast<const float*>(ppost), static_cast<const float*>(pcomb),
+               static_cast<const float*>(partial), M, static_cast<const float*>(scale), static_cast<const float*>(base),
+               iters, hc_eps, static_cast<const float*>(use_pre), static_cast<float*>(out_pre),
+               static_cast<float*>(out_post), static_cast<float*>(out_comb), static_cast<const __nv_bfloat16*>(w),
+               static_cast<__nv_bfloat16*>(xn), eps);
     return static_cast<int>(cudaGetLastError());
 }
 

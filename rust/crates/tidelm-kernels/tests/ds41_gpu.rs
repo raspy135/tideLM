@@ -2024,3 +2024,73 @@ fn moe_prefill_matches_the_decode_kernels_and_is_pair_invariant() {
         }
     }
 }
+
+#[test]
+fn ds_hc_site_matches_six_launches() {
+    let Some(st) = setup() else { return };
+    let mut rng = Rng(0x517e_d541);
+    let (h_dim, hc, n_mix, splits) = (5120usize, 4usize, 24usize, 16usize);
+    let d_all = hc * h_dim;
+    let fn_w: Vec<f32> = (0..n_mix * d_all).map(|_| rng.normal() * 0.02).collect();
+    let scale: Vec<f32> = vec![0.12, 0.15, 0.08];
+    let base: Vec<f32> = (0..n_mix).map(|_| rng.normal() * 0.2).collect();
+    let w = rng.bf16_vec(h_dim, 0.8);
+    let (dfn, dscale, dbase, dw) = (dev(&fn_w), dev(&scale), dev(&base), dev(&w));
+    for m in [1usize, 4, 6, 12] {
+        for with_y in [false, true] {
+            let h0 = rng.bf16_vec(m * d_all, 0.5);
+            let y0 = rng.bf16_vec(m * h_dim, 0.5);
+            let ppost: Vec<f32> = (0..m * hc).map(|_| 0.5 + rng.unif()).collect();
+            let pcomb: Vec<f32> = (0..m * hc * hc).map(|_| 0.1 + 0.3 * rng.unif()).collect();
+            let use_pre: Vec<f32> = (0..m * hc).map(|_| 0.1 + 0.4 * rng.unif()).collect();
+            let (dy, dpp, dpc, duse) = (dev(&y0), dev(&ppost), dev(&pcomb), dev(&use_pre));
+            // Reference: 6 separate launches
+            let rh = dev(&h0);
+            let r_rsq = DeviceBuffer::<f32>::zeroed(m).unwrap();
+            let r_part = DeviceBuffer::<f32>::zeroed(splits * m * n_mix).unwrap();
+            let r_mix = DeviceBuffer::<f32>::zeroed(m * n_mix).unwrap();
+            let r_pre = DeviceBuffer::<f32>::zeroed(m * hc).unwrap();
+            let r_post = DeviceBuffer::<f32>::zeroed(m * hc).unwrap();
+            let r_comb = DeviceBuffer::<f32>::zeroed(m * hc * hc).unwrap();
+            let r_xn = DeviceBuffer::<u16>::zeroed(m * h_dim).unwrap();
+            if with_y {
+                ok(unsafe { ds_hc_post(st.raw(), p(&dy), p(&rh), p(&dpp), p(&dpc), p(&rh), m as i32, h_dim as i32) });
+            }
+            ok(unsafe { ds_row_rsqrt(st.raw(), p(&rh), d_all as i64, m as i32, d_all as i32, 1e-6, p(&r_rsq)) });
+            ok(unsafe {
+                ds_linear_f32w(st.raw(), p(&rh), d_all as i64, p(&dfn), m as i32, n_mix as i32, d_all as i32,
+                               splits as i32, null(), n_mix as i64, p(&r_part))
+            });
+            ok(unsafe { ds_splits_reduce(st.raw(), p(&r_part), splits as i32, m as i32, n_mix as i32, null(), p(&r_mix), n_mix as i64) });
+            ok(unsafe {
+                ds_hc_sinkhorn(st.raw(), p(&r_mix), p(&r_rsq), p(&dscale), p(&dbase), m as i32, 20, 1e-6,
+                               p(&r_pre), p(&r_post), p(&r_comb))
+            });
+            ok(unsafe { ds_hc_pre_norm(st.raw(), p(&rh), p(&duse), p(&dw), p(&r_xn), m as i32, h_dim as i32, hc as i32, 1e-6) });
+            // Fused: 2 launches
+            let fh = dev(&h0);
+            let f_part = DeviceBuffer::<f32>::zeroed(splits * m * n_mix).unwrap();
+            let f_pre = DeviceBuffer::<f32>::zeroed(m * hc).unwrap();
+            let f_post = DeviceBuffer::<f32>::zeroed(m * hc).unwrap();
+            let f_comb = DeviceBuffer::<f32>::zeroed(m * hc * hc).unwrap();
+            let f_xn = DeviceBuffer::<u16>::zeroed(m * h_dim).unwrap();
+            ok(unsafe {
+                ds_hc_site(st.raw(), if with_y { p(&dy) } else { null() }, p(&fh), p(&dpp), p(&dpc), p(&dfn),
+                           n_mix as i32, h_dim as i32, hc as i32, splits as i32, p(&f_part), p(&dscale), p(&dbase),
+                           20, 1e-6, p(&duse), p(&f_pre), p(&f_post), p(&f_comb), p(&dw), p(&f_xn), m as i32, 1e-6)
+            });
+            st.synchronize().unwrap();
+            assert_eq!(fh.download().unwrap(), rh.download().unwrap(), "h mismatch m={m} with_y={with_y}");
+            assert_eq!(f_xn.download().unwrap(), r_xn.download().unwrap(), "xn mismatch m={m} with_y={with_y}");
+            for (name, got, want) in [
+                ("pre", f_pre.download().unwrap(), r_pre.download().unwrap()),
+                ("post", f_post.download().unwrap(), r_post.download().unwrap()),
+                ("comb", f_comb.download().unwrap(), r_comb.download().unwrap()),
+            ] {
+                for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                    assert!((g - w).abs() <= 2e-6, "{name}[{i}] m={m} with_y={with_y}: got {g}, want {w}");
+                }
+            }
+        }
+    }
+}

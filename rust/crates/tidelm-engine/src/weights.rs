@@ -111,6 +111,33 @@ impl<'a> Loader<'a> {
         Ok(Fp8 { w, s, n: rows, k })
     }
 
+    /// Stack two 32-row-aligned slices of FP8 weights with shared `k` vertically into one Fp8
+    /// matrix `[rows_a + rows_b, k]` so both run in a single GEMM with exact scale alignment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fp8_rows_stack(&mut self, pa: &str, na: usize, r0a: usize, rowsa: usize,
+                          pb: &str, nb: usize, r0b: usize, rowsb: usize, k: usize) -> Result<Fp8> {
+        if r0a % 32 != 0 || rowsa % 32 != 0 || r0a + rowsa > na {
+            return Err(format!("{pa}: rows {r0a}..{} of {na} do not split on 32-row scale blocks", r0a + rowsa).into());
+        }
+        if r0b % 32 != 0 || rowsb % 32 != 0 || r0b + rowsb > nb {
+            return Err(format!("{pb}: rows {r0b}..{} of {nb} do not split on 32-row scale blocks", r0b + rowsb).into());
+        }
+        let lds = k.div_ceil(32);
+        let (wna, sna) = (format!("{pa}.weight"), format!("{pa}.scale"));
+        let (wnb, snb) = (format!("{pb}.weight"), format!("{pb}.scale"));
+        self.checked(&wna, "F8_E4M3", Some(&[na, k]))?;
+        self.checked(&sna, "F8_E8M0", Some(&[na.div_ceil(32), lds]))?;
+        self.checked(&wnb, "F8_E4M3", Some(&[nb, k]))?;
+        self.checked(&snb, "F8_E8M0", Some(&[nb.div_ceil(32), lds]))?;
+        let w = DeviceBuffer::<u8>::new((rowsa + rowsb) * k)?;
+        self.read_into(&wna, r0a * k, (r0a + rowsa) * k, w.raw())?;
+        self.read_into(&wnb, r0b * k, (r0b + rowsb) * k, w.ptr_at(rowsa * k))?;
+        let s = DeviceBuffer::<u8>::new((rowsa + rowsb) / 32 * lds)?;
+        self.read_into(&sna, r0a / 32 * lds, (r0a + rowsa) / 32 * lds, s.raw())?;
+        self.read_into(&snb, r0b / 32 * lds, (r0b + rowsb) / 32 * lds, s.ptr_at(rowsa / 32 * lds))?;
+        Ok(Fp8 { w, s, n: rowsa + rowsb, k })
+    }
+
     /// Elements `[e0, e0 + n)` of a 1-D F32 tensor.
     pub fn f32_range(&mut self, name: &str, len: usize, e0: usize, n: usize) -> Result<DeviceBuffer<f32>> {
         self.checked(name, "F32", Some(&[len]))?;
@@ -186,9 +213,9 @@ pub struct Layer {
     pub q_norm: DeviceBuffer<u16>,
     pub kv_norm: DeviceBuffer<u16>,
     pub attn_sink: DeviceBuffer<f32>,
-    pub wq_a: Fp8,
+    /// Stacked `[q_lora_rank + head_dim, dim]`: `wq_a` then `wkv` (32-row aligned).
+    pub wqkv: Fp8,
     pub wq_b: Fp8,
-    pub wkv: Fp8,
     pub wo_a: Fp8,
     pub wo_b: Fp8,
     pub hc_attn_fn: DeviceBuffer<f32>,
@@ -201,9 +228,9 @@ pub struct Layer {
     pub gate_bias: DeviceBuffer<f32>,
     /// the selection bias of image rows (model.py moe's image_mask), where the checkpoint has one
     pub gate_bias_vl: Option<DeviceBuffer<f32>>,
-    pub sh_w1: Fp8,
+    /// Stacked `[2 * il, dim]`: this rank's `sh_w1` then `sh_w3` (32-row aligned).
+    pub sh_w13: Fp8,
     pub sh_w2: Fp8,
-    pub sh_w3: Fp8,
     pub compressor: Option<Compressor>,
     pub indexer: Option<Indexer>,
     pub engram: Option<EngramW>,
@@ -303,12 +330,12 @@ impl Layer {
             q_norm: ld.bf16(&attn("q_norm.weight"), &[cfg.q_lora_rank])?,
             kv_norm: ld.bf16(&attn("kv_norm.weight"), &[cfg.head_dim])?,
             attn_sink: ld.f32_range(&attn("attn_sink"), cfg.n_heads, t.rows(cfg.n_heads).0, t.rows(cfg.n_heads).1)?,
-            wq_a: ld.fp8(&attn("wq_a"), cfg.q_lora_rank, d)?,
+            wqkv: ld.fp8_rows_stack(&attn("wq_a"), cfg.q_lora_rank, 0, cfg.q_lora_rank,
+                                    &attn("wkv"), cfg.head_dim, 0, cfg.head_dim, d)?,
             wq_b: {
                 let n = cfg.n_heads * cfg.head_dim;
                 ld.fp8_rows(&attn("wq_b"), n, cfg.q_lora_rank, t.rows(n).0, t.rows(n).1)?
             },
-            wkv: ld.fp8(&attn("wkv"), cfg.head_dim, d)?,
             wo_a: {
                 let n = cfg.o_groups * cfg.o_lora_rank;
                 ld.fp8_rows(&attn("wo_a"), n, cfg.n_heads * cfg.head_dim / cfg.o_groups, t.rows(n).0, t.rows(n).1)?
@@ -326,15 +353,13 @@ impl Layer {
                 true => Some(ld.f32(&format!("{p}ffn.gate.bias_vl"), &[n_experts])?),
                 false => None,
             },
-            sh_w1: {
+            sh_w13: {
                 let n = cfg.moe_inter_dim;
-                ld.fp8_rows(&format!("{p}ffn.shared_experts.w1"), n, d, t.rows(n).0, t.rows(n).1)?
+                let (r0, rows) = t.rows(n);
+                ld.fp8_rows_stack(&format!("{p}ffn.shared_experts.w1"), n, r0, rows,
+                                  &format!("{p}ffn.shared_experts.w3"), n, r0, rows, d)?
             },
             sh_w2: ld.fp8_rows(&format!("{p}ffn.shared_experts.w2"), d, cfg.moe_inter_dim, t.rows(d).0, t.rows(d).1)?,
-            sh_w3: {
-                let n = cfg.moe_inter_dim;
-                ld.fp8_rows(&format!("{p}ffn.shared_experts.w3"), n, d, t.rows(n).0, t.rows(n).1)?
-            },
             compressor,
             indexer,
             engram,
@@ -357,11 +382,13 @@ pub struct DsparkW {
 }
 
 impl DsparkW {
-    pub fn load(ld: &mut Loader, cfg: &Config) -> Result<Self> {
+    pub fn load(ld: &mut Loader, cfg: &Config, tp: Option<Tp>) -> Result<Self> {
         let (d, v, r) = (cfg.dim, cfg.vocab_size, cfg.dspark_markov_rank);
         let last = cfg.n_mtp_layers - 1;
+        let t = tp.unwrap_or(Tp { rank: 0, world: 1 });
+        let (r0, rows) = t.rows(d);
         Ok(DsparkW {
-            main_proj: ld.fp8("mtp.0.main_proj", d, d * cfg.dspark_target_layer_ids.len())?,
+            main_proj: ld.fp8_rows("mtp.0.main_proj", d, d * cfg.dspark_target_layer_ids.len(), r0, rows)?,
             main_norm: ld.bf16("mtp.0.main_norm.weight", &[d])?,
             norm: ld.bf16(&format!("mtp.{last}.norm.weight"), &[d])?,
             markov_embed: ld.bf16(&format!("mtp.{last}.markov_head.embed.weight"), &[v, r])?,

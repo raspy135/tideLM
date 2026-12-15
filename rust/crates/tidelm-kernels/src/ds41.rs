@@ -77,6 +77,17 @@ extern "C" {
         comb: *const c_void, out: *mut c_void, m: c_int, d: c_int,
     ) -> c_int;
 
+    /// Fused decode mHC site for V4.1 (H=5120, hc=4, n_mix=24, splits=16, M=1..=16): closes `y`
+    /// (optional) into `h`, computes the mix GEMV + Sinkhorn -> `out_pre/post/comb`, and runs
+    /// `hc_pre_norm` with `use_pre` -> `xn` in 2 launches.
+    pub fn ds_hc_site(
+        stream: CudaStream, y: *const c_void, h: *mut c_void, ppost: *const c_void, pcomb: *const c_void,
+        fn_w: *const c_void, n_mix: c_int, h_dim: c_int, hc: c_int, splits: c_int, partial: *mut c_void,
+        scale: *const c_void, base: *const c_void, iters: c_int, hc_eps: f32, use_pre: *const c_void,
+        out_pre: *mut c_void, out_post: *mut c_void, out_comb: *mut c_void, w: *const c_void, xn: *mut c_void,
+        m: c_int, eps: f32,
+    ) -> c_int;
+
     /// RoPE in place on dims [offset, offset + rd) of each of `heads` heads per row;
     /// `table` is float2 [positions][rd/2] (cos, sin).
     pub fn ds_rope(
