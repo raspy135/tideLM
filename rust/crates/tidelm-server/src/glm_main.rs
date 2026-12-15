@@ -108,14 +108,17 @@ pub fn main(args: &[String], model_dir: PathBuf) -> tidelm_engine::Result<()> {
         pf_slots: pf_slots,
         pack: PathBuf::from(&pack),
         lanes: num("--lanes", 1.0)? as usize,
-        guard_extra: format!("graphs {} hot {} async {} predict {} victim {} rescue {} oracle {} prefix {} gb {} preload {} exlr8-round {} pf-load {pf_load} must {}",
+        guard_extra: format!("graphs {} hot {} async {} predict {} victim {} rescue {} oracle {} prefix {} gb {} preload {} exlr8-round {} pf-load {pf_load} must {} draft-vocab {}:{} db {}",
                              args.iter().any(|a| a == "--graphs"),
                              arg(args, "--hot").unwrap_or_else(|| "1".into()), arg(args, "--hot-async").unwrap_or_default(),
                              arg(args, "--hot-predict").unwrap_or_default(), arg(args, "--hot-victim").unwrap_or_default(),
                              arg(args, "--hot-rescue").unwrap_or_default(),
                              tidelm_glm::adapt::HotOracle::guard(rank)?, arg(args, "--prefix-disk").is_some(), arg(args, "--prefix-disk-gb").unwrap_or_default(),
                              arg(args, "--preload").unwrap_or_default(), if exlr8_exact { "exact" } else { "fast" },
-                             arg(args, "--hot-must").unwrap_or_else(|| "0.3".into())),
+                             arg(args, "--hot-must").unwrap_or_else(|| "0.3".into()),
+                             std::env::var("GLM_DRAFT_VOCAB").unwrap_or_default(),
+                             std::env::var("GLM_DRAFT_VOCAB_ROWS").unwrap_or_default(),
+                             std::env::var("TIDELM_GLM_DOORBELL").unwrap_or_else(|_| "1".into())),
     };
     tidelm_cuda::set_device(0)?;
     let e = cfg.experts;

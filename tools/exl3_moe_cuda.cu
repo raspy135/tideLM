@@ -180,9 +180,51 @@ __device__ __forceinline__ void decode_tile(const uint32_t (&w)[Fmt<K2>::LW], co
         for (int g = 0; g < NG; ++g) {
             const uint32_t whi = fetch<Fmt<K2>::LW>(w, m.hi[g]);
             const uint32_t wlo = fetch<Fmt<K2>::LW>(w, m.lo[g]);
-            const uint64_t mm = ((((uint64_t)wlo) << 32) | whi) >> m.sh[g];
+            const uint32_t lo32 = __funnelshift_r(whi, wlo, m.sh[g]);
+            const uint32_t hi32 = wlo >> m.sh[g];
 #pragma unroll
-            for (int j = 0; j < GV; ++j) st[g * GV + j] = (uint32_t)(mm >> Fmt<K2>::off(j)) & 0xffffu;
+            for (int j = 0; j < GV; ++j) {
+                const int off = Fmt<K2>::off(j);
+                st[g * GV + j] = (off <= 16 ? (lo32 >> off) : __funnelshift_r(lo32, hi32, off)) & 0xffffu;
+            }
+        }
+    }
+    b0[0] = cb_pair<CB>(st[0], st[1]);
+    b0[1] = cb_pair<CB>(st[2], st[3]);
+    b1[0] = cb_pair<CB>(st[4], st[5]);
+    b1[1] = cb_pair<CB>(st[6], st[7]);
+}
+
+// Same as decode_tile, reading each lane's words directly from smem (no warp __shfl_sync).
+template <int CB, int K2>
+__device__ __forceinline__ void decode_tile_smem(const uint32_t* sw, const LaneMap<K2>& m, int lane,
+                                                 uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+    uint32_t st[8];
+    if constexpr (K2 == 8) {
+        const uint32_t w0 = sw[lane];
+        const uint32_t p = sw[(lane + 31) & 31];
+        const uint32_t s = __funnelshift_r(w0, p, 20);
+        st[0] = (s >> 8) & 0xffffu;
+        st[1] = (s >> 4) & 0xffffu;
+        st[2] = s & 0xffffu;
+        st[3] = w0 >> 16;
+        st[4] = (w0 >> 12) & 0xffffu;
+        st[5] = (w0 >> 8) & 0xffffu;
+        st[6] = (w0 >> 4) & 0xffffu;
+        st[7] = w0 & 0xffffu;
+    } else {
+        constexpr int GV = Fmt<K2>::GV, NG = Fmt<K2>::NG;
+#pragma unroll
+        for (int g = 0; g < NG; ++g) {
+            const uint32_t whi = sw[m.hi[g]];
+            const uint32_t wlo = sw[m.lo[g]];
+            const uint32_t lo32 = __funnelshift_r(whi, wlo, m.sh[g]);
+            const uint32_t hi32 = wlo >> m.sh[g];
+#pragma unroll
+            for (int j = 0; j < GV; ++j) {
+                const int off = Fmt<K2>::off(j);
+                st[g * GV + j] = (off <= 16 ? (lo32 >> off) : __funnelshift_r(lo32, hi32, off)) & 0xffffu;
+            }
         }
     }
     b0[0] = cb_pair<CB>(st[0], st[1]);
@@ -309,11 +351,11 @@ __device__ __forceinline__ uint64_t l2_evict_first() {
 // runs 61 KB apart then reads at ~200 GB/s with one step in flight and ~180 with more (more requests,
 // not more bytes, in flight), against ~230 for the same runs as 16-byte loads.
 // The words, the decode and the mma chain are warp_tiles' exactly: the outputs are bit-identical.
-template <int CB, int K2, int NT, int S>
+template <int CB, int K2, int NT, int S, bool SKIP_HI = false>
 __device__ __forceinline__ void warp_tiles_cp(const uint32_t* __restrict__ T, int NTILES, int kt0, int nkt, int nt0,
                                               const half* x0, const half* x1, bool ok0, bool ok1, int lane,
                                               float (&acc)[NT][2][4], uint32_t* ring) {
-    constexpr int TW = Fmt<K2>::TW, LW = Fmt<K2>::LW, STEP = NT * TW, CH = STEP / 4;
+    constexpr int TW = Fmt<K2>::TW, STEP = NT * TW, CH = STEP / 4;
     static_assert(STEP % 4 == 0, "a step's run is whole 16-byte chunks");
     const LaneMap<K2> map(lane);
     const size_t kstride = (size_t)NTILES * TW;
@@ -338,20 +380,12 @@ __device__ __forceinline__ void warp_tiles_cp(const uint32_t* __restrict__ T, in
         cp_commit();
         const uint32_t* sw = ring + (it % S) * STEP;
         const int k = (kt0 + it) * 16;
-        uint32_t a[4] = {load_pair(x0 + k, ok0), load_pair(x1 + k, ok1), load_pair(x0 + k + 8, ok0),
-                         load_pair(x1 + k + 8, ok1)};
+        uint32_t a[4] = {load_pair(x0 + k, ok0), SKIP_HI ? 0u : load_pair(x1 + k, ok1),
+                         load_pair(x0 + k + 8, ok0), SKIP_HI ? 0u : load_pair(x1 + k + 8, ok1)};
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
-            uint32_t w[LW];
-#pragma unroll
-            for (int l = 0; l < LW; ++l) {
-                if constexpr ((TW % 32) == 0)
-                    w[l] = sw[i * TW + l * 32 + lane];
-                else
-                    w[l] = (l * 32 + lane < TW) ? sw[i * TW + l * 32 + lane] : 0u;
-            }
             uint32_t b0[2], b1[2];
-            decode_tile<CB, K2>(w, map, lane, b0, b1);
+            decode_tile_smem<CB, K2>(sw + i * TW, map, lane, b0, b1);
             mma16816(acc[i][0], a, b0);
             mma16816(acc[i][1], a, b1);
         }
@@ -361,21 +395,25 @@ __device__ __forceinline__ void warp_tiles_cp(const uint32_t* __restrict__ T, in
 
 __host__ __device__ constexpr bool k2_supported(int k2) { return k2 >= 2 && k2 <= 16; }
 
-// Program (expert u, n block, split and member tile): up to 16 members times W_q over the split's K range.
+// Program (expert u, n block, split and member tile): up to RMAX members times W_q over the split's K range.
 // Here `uids[u]` is an ARENA SLOT id; `tp*[slot]` is that slot's trellis pointer. PF > 0: PF steps of
 // trellis words in registers (warp_tiles); PF = -S: S stages of them in shared memory (warp_tiles_cp),
-// the dynamic shared memory grouped_smem<NT, W, -PF, HI>() bytes.
-template <int NT, int W, int S, int HI>
+// the dynamic shared memory grouped_smem<NT, W, -PF, HI, RMAX>() bytes.
+template <int NT, int W, int S, int HI, int RMAX = 16>
 __host__ __device__ constexpr int grouped_smem() {
-    return (W * S * NT * 4 * HI * 4 > W * 16 * NT * 16 * 4) ? W * S * NT * 4 * HI * 4 : W * 16 * NT * 16 * 4;
+    return (W * S * NT * 4 * HI * 4 > W * RMAX * NT * 16 * 4) ? W * S * NT * 4 * HI * 4 : W * RMAX * NT * 16 * 4;
 }
 
-template <int CB, int NT, int W, int PF, int LO, int HI>
+constexpr float HAD_SCALE = 0.08838834764831845f;   // 1 / sqrt(128)
+__device__ __forceinline__ void fwht128(float (&v)[4], int lane);
+
+template <int CB, int NT, int W, int PF, int LO, int HI, int RMAX = 16>
 __global__ void __launch_bounds__(W * 32) grouped_kernel(
     const half* __restrict__ X0, const half* __restrict__ X1, const int64_t* __restrict__ TP0,
     const int64_t* __restrict__ TP1, const int* __restrict__ K2_0, const int* __restrict__ K2_1,
     const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
-    float* __restrict__ Z, int K, int N, int P, int SK, int maxm, int slots) {
+    float* __restrict__ Z, int K, int N, int P, int SK, int maxm, int slots,
+    const half* __restrict__ svh, void* __restrict__ out, int out_bf16) {
     pdl_enter();
     const int u = blockIdx.x;
     if (u >= ucount[0]) return;
@@ -395,12 +433,12 @@ __global__ void __launch_bounds__(W * 32) grouped_kernel(
     __shared__ int rows_sh[16];
     if (threadIdx.x < 16) {
         const int m = mtile * 16 + threadIdx.x;
-        const int code = m < maxm ? members[u * maxm + m] : -1;
+        const int code = (threadIdx.x < RMAX && m < maxm) ? members[u * maxm + m] : -1;
         rows_sh[threadIdx.x] = code >= 0 ? (code >> 5) * slots + (code & 31) : -1;
     }
     __syncthreads();
     if (rows_sh[0] < 0) return;
-    const int r0 = rows_sh[g], r1 = rows_sh[g + 8];
+    const int r0 = rows_sh[g], r1 = (RMAX > 8) ? rows_sh[g + 8] : -1;
     const half* x0 = X + (size_t)(r0 < 0 ? 0 : r0) * K + 2 * t;
     const half* x1 = X + (size_t)(r1 < 0 ? 0 : r1) * K + 2 * t;
 
@@ -423,8 +461,8 @@ __global__ void __launch_bounds__(W * 32) grouped_kernel(
     case K2_:                                                                                                   \
         if constexpr (K2_ >= LO && K2_ <= HI) {                                                                 \
             if constexpr (PF < 0)                                                                               \
-                warp_tiles_cp<CB, K2_, NT, -PF>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane,  \
-                                                acc, dyn_sh + warp * ring_words);                               \
+                warp_tiles_cp<CB, K2_, NT, -PF, (RMAX <= 8)>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0,    \
+                                                             r1 >= 0, lane, acc, dyn_sh + warp * ring_words);   \
             else                                                                                                \
                 warp_tiles<CB, K2_, NT, PF>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc); \
         } else                                                                                                  \
@@ -438,12 +476,12 @@ __global__ void __launch_bounds__(W * 32) grouped_kernel(
             __trap();
     }
 
-    float (*red)[16][NT * 16];
+    float (*red)[RMAX][NT * 16];
     if constexpr (PF < 0) {
         __syncthreads();   // every warp is done with its ring, which red overlays
-        red = reinterpret_cast<float (*)[16][NT * 16]>(dyn_sh);
+        red = reinterpret_cast<float (*)[RMAX][NT * 16]>(dyn_sh);
     } else {
-        __shared__ float red_st[W][16][NT * 16];
+        __shared__ float red_st[W][RMAX][NT * 16];
         red = red_st;
     }
 #pragma unroll
@@ -451,13 +489,49 @@ __global__ void __launch_bounds__(W * 32) grouped_kernel(
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int col = i * 16 + h * 8 + 2 * t;
-            red[warp][g][col] = acc[i][h][0];
-            red[warp][g][col + 1] = acc[i][h][1];
-            red[warp][g + 8][col] = acc[i][h][2];
-            red[warp][g + 8][col + 1] = acc[i][h][3];
+            if (g < RMAX) {
+                red[warp][g][col] = acc[i][h][0];
+                red[warp][g][col + 1] = acc[i][h][1];
+            }
+            if constexpr (RMAX > 8) {
+                red[warp][g + 8][col] = acc[i][h][2];
+                red[warp][g + 8][col + 1] = acc[i][h][3];
+            }
         }
     __syncthreads();
-    for (int idx = threadIdx.x; idx < 16 * NT * 16; idx += W * 32) {
+    if constexpr (NT == 8) {
+        if (svh != nullptr) {
+            // Fused dense_out epilogue (SK == 1, mats == 1, NT * 16 == 128): each warp finishes
+            // one or more rows' 128-wide block directly from red[][][], skipping the Z roundtrip
+            // and dense_out_kernel launch (bit-exact with dense_out_kernel).
+            const int n0 = nt0 * 16 + 4 * lane;
+            for (int row = warp; row < RMAX; row += W) {
+                const int r = rows_sh[row];
+                if (r < 0) continue;
+                float v[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int col = 4 * lane + j;
+                    float s = red[0][row][col];
+#pragma unroll
+                    for (int w = 1; w < W; ++w) s += red[w][row][col];
+                    v[j] = s;
+                }
+                fwht128(v, lane);
+                const half* sv = svh + (size_t)(r % slots) * N + n0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float y = v[j] * HAD_SCALE * __half2float(sv[j]);
+                    if (out_bf16)
+                        reinterpret_cast<__nv_bfloat16*>(out)[(size_t)r * N + n0 + j] = __float2bfloat16_rn(y);
+                    else
+                        reinterpret_cast<float*>(out)[(size_t)r * N + n0 + j] = y;
+                }
+            }
+            return;
+        }
+    }
+    for (int idx = threadIdx.x; idx < RMAX * NT * 16; idx += W * 32) {
         const int row = idx / (NT * 16), col = idx % (NT * 16);
         const int r = rows_sh[row];
         if (r < 0) continue;
@@ -472,18 +546,30 @@ template <int CB>
 void grouped_launch(const void* x0, const void* x1, const int64_t* tp0, const int64_t* tp1, const int* k2_0,
                     const int* k2_1, const int* uids, const int* ucount, const int* members, float* z, int K, int N,
                     int P, int SK, int maxm, int slots, int nexp_max, int mats, int nt, int warps, int pf, int lo,
-                    int hi, cudaStream_t stream) {
+                    int hi, int row_cap, const void* svh, void* out, int out_bf16, cudaStream_t stream) {
     const int MT = (maxm + 15) / 16;
+    const int rmax = (MT == 1 && row_cap > 0 && row_cap <= 4) ? 4 : ((MT == 1 && row_cap > 0 && row_cap <= 8) ? 8 : 16);
     dim3 grid((unsigned)nexp_max, (unsigned)(N / (16 * nt)), (unsigned)(mats * SK * MT));
+#define EXL3_LAUNCH_R(NT_, W_, PF_, LO_, HI_, RM_)                                                              \
+    do {                                                                                                        \
+        constexpr int smem_ = (PF_) < 0 ? grouped_smem<NT_, W_, -(PF_), HI_, RM_>() : 0;                        \
+        pdl_launch(grouped_kernel<CB, NT_, W_, PF_, LO_, HI_, RM_>, grid, W_ * 32, smem_, stream,               \
+            (const half*)x0, (const half*)x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, SK,      \
+            maxm, slots, (const half*)svh, out, out_bf16);                                                      \
+    } while (0)
 #define EXL3_LAUNCH(NT_, W_, PF_, LO_, HI_)                                                                     \
     do {                                                                                                        \
-        constexpr int smem_ = (PF_) < 0 ? grouped_smem<NT_, W_, -(PF_), HI_>() : 0;                             \
-        pdl_launch(grouped_kernel<CB, NT_, W_, PF_, LO_, HI_>, grid, W_ * 32, smem_, stream,                            \
-            (const half*)x0, (const half*)x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, SK,      \
-            maxm, slots);                                                                                       \
+        if constexpr ((PF_) < 0) {                                                                              \
+            if (rmax == 4) EXL3_LAUNCH_R(NT_, W_, PF_, LO_, HI_, 4);                                            \
+            else if (rmax == 8) EXL3_LAUNCH_R(NT_, W_, PF_, LO_, HI_, 8);                                       \
+            else EXL3_LAUNCH_R(NT_, W_, PF_, LO_, HI_, 16);                                                     \
+        } else {                                                                                                \
+            EXL3_LAUNCH_R(NT_, W_, PF_, LO_, HI_, 16);                                                          \
+        }                                                                                                       \
     } while (0)
 #define EXL3_RANGES(NT_, W_, PF_)                                                                               \
     if (lo == 8 && hi == 8) EXL3_LAUNCH(NT_, W_, PF_, 8, 8);                                                    \
+    else if (lo >= 2 && hi <= 8) EXL3_LAUNCH(NT_, W_, PF_, 2, 8);                                               \
     else if (lo >= 2 && hi <= 10) EXL3_LAUNCH(NT_, W_, PF_, 2, 10);                                             \
     else EXL3_LAUNCH(NT_, W_, PF_, 2, 16);
     if (nt == 8 && warps == 4 && pf == 1) { EXL3_RANGES(8, 4, 1) }
@@ -495,6 +581,7 @@ void grouped_launch(const void* x0, const void* x1, const int64_t* tp0, const in
     else { EXL3_CHECK(false, "unsupported tile setting"); }
 #undef EXL3_RANGES
 #undef EXL3_LAUNCH
+#undef EXL3_LAUNCH_R
 }
 
 // ---------------------------------------------------------------- prefill: one decode per tile, MT m-tiles
@@ -1135,8 +1222,7 @@ void prefill_smem_cb_launch(const void* x0, const void* x1, const int64_t* tp0, 
 // up: TP0 / X0 and TP1 / X1, NB_STRIDE 0, AX 2), or as adjacent 128-column halves of one matrix
 // (down: NB_STRIDE 8, AX 1).
 constexpr int FAT_THREADS = 256, FAT_WARPS = 8, FAT_MB = 4, FAT_TILE_K = 32, FAT_STAGES = 4;
-constexpr float HAD_SCALE = 0.08838834764831845f;   // 1 / sqrt(128)
-__device__ __forceinline__ void fwht128(float (&v)[4], int lane);
+// (HAD_SCALE and fwht128 declared above grouped_kernel)
 __device__ __forceinline__ float swiglu_act(float g, float u, float svg, float svu, float limit);
 
 template <int K2, int NS, int AX>
@@ -1581,7 +1667,10 @@ __global__ void dense_rot_kernel(const TIN* __restrict__ x, int x_stride, const 
     pdl_enter();
     const int r = blockIdx.x, blk = blockIdx.y, lane = threadIdx.x;
     const half* s = suh + (size_t)(r % G) * K + blk * 128 + 4 * lane;
-    const TIN* xr = x + (size_t)r * x_stride + blk * 128 + 4 * lane;
+    // Negative x_stride: replicate each input row across G groups without an upfront dup_rows copy.
+    const int xr_idx = x_stride < 0 ? (r / G) : r;
+    const int stride = x_stride < 0 ? -x_stride : x_stride;
+    const TIN* xr = x + (size_t)xr_idx * stride + blk * 128 + 4 * lane;
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] = to_f<TIN>(xr[j]) * __half2float(s[j]);
@@ -1829,24 +1918,40 @@ void exl3m_rot_in(const void* x, int x_stride, const int* pick, const void* suh0
                                                       (const half*)suh1, (half*)out0, (half*)out1, K, slots, E);
 }
 
+void exl3m_grouped_out(const void* X0, const void* X1, const int64_t* tp0, const int64_t* tp1, const int* k2_0,
+                       const int* k2_1, const int* uids, const int* ucount, const int* members, float* Z, int K, int N,
+                       int P, int SK, int maxm, int slots, int nexp_max, int mats, int nt, int warps, int pf, int lo,
+                       int hi, int cb, int row_cap, const void* svh, void* out, int out_bf16, cudaStream_t s) {
+    if (cb == 6) exl3::grouped_launch<6>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
+                                         maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s);
+    else if (cb == 5) exl3::grouped_launch<5>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
+                                         maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s);
+    else if (cb == 4) exl3::grouped_launch<4>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
+                                         maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s);
+    else if (cb == 3) exl3::grouped_launch<3>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
+                                         maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s);
+    else if (cb == 2) exl3::grouped_launch<2>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
+                                         maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s);
+    else if (cb == 1) exl3::grouped_launch<1>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
+                                              maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s);
+    else exl3::grouped_launch<0>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK, maxm, slots,
+                                 nexp_max, mats, nt, warps, pf, lo, hi, row_cap, svh, out, out_bf16, s);
+}
+
+void exl3m_grouped_cap(const void* X0, const void* X1, const int64_t* tp0, const int64_t* tp1, const int* k2_0,
+                       const int* k2_1, const int* uids, const int* ucount, const int* members, float* Z, int K, int N,
+                       int P, int SK, int maxm, int slots, int nexp_max, int mats, int nt, int warps, int pf, int lo,
+                       int hi, int cb, int row_cap, cudaStream_t s) {
+    exl3m_grouped_out(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK, maxm, slots, nexp_max,
+                      mats, nt, warps, pf, lo, hi, cb, row_cap, nullptr, nullptr, 0, s);
+}
+
 void exl3m_grouped(const void* X0, const void* X1, const int64_t* tp0, const int64_t* tp1, const int* k2_0,
                    const int* k2_1, const int* uids, const int* ucount, const int* members, float* Z, int K, int N,
                    int P, int SK, int maxm, int slots, int nexp_max, int mats, int nt, int warps, int pf, int lo,
                    int hi, int cb, cudaStream_t s) {
-    if (cb == 6) exl3::grouped_launch<6>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
-                                         maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, s);
-    else if (cb == 5) exl3::grouped_launch<5>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
-                                         maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, s);
-    else if (cb == 4) exl3::grouped_launch<4>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
-                                         maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, s);
-    else if (cb == 3) exl3::grouped_launch<3>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
-                                         maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, s);
-    else if (cb == 2) exl3::grouped_launch<2>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
-                                         maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, s);
-    else if (cb == 1) exl3::grouped_launch<1>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK,
-                                              maxm, slots, nexp_max, mats, nt, warps, pf, lo, hi, s);
-    else exl3::grouped_launch<0>(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK, maxm, slots,
-                                 nexp_max, mats, nt, warps, pf, lo, hi, s);
+    exl3m_grouped_cap(X0, X1, tp0, tp1, k2_0, k2_1, uids, ucount, members, Z, K, N, P, SK, maxm, slots, nexp_max,
+                      mats, nt, warps, pf, lo, hi, cb, maxm, s);
 }
 
 void exl3m_prefill(const void* X0, const void* X1, const int64_t* tp0, const int64_t* tp1, const int* k2_0,

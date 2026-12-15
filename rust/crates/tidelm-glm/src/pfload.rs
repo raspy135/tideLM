@@ -30,12 +30,325 @@
 //! the same), the sums run in row order in f64, and ties break by expert id, so the pair reads
 //! the same experts with no message. Each rank reads its own half of each record.
 
-use std::sync::mpsc;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Instant;
 
+use tidelm_cuda::DeviceBuffer;
+use tidelm_model::direct_io::{DirectFile, ALIGN};
+
 use crate::adapt::{readers, ReadJob};
+use crate::arena::{Pack, Record};
 use crate::forward::Engine;
 use crate::Result;
+
+const DB_MAX_STAGE: usize = 8;
+
+struct StageReadJob {
+    off: u64,
+    nbytes: usize,
+    dst_host: usize,
+    buf_len: usize,
+    done: mpsc::Sender<std::result::Result<(), String>>,
+}
+
+/// Pure-Linux O_DIRECT reader pool with ZERO CUDA calls: reads straight into mapped pinned staging
+/// memory so the doorbell worker can never deadlock against CUDA driver locks during stream sync or
+/// graph instantiation.
+fn stage_readers(pack: &Pack, threads: usize) -> Result<mpsc::Sender<StageReadJob>> {
+    let (tx, rx) = mpsc::channel::<StageReadJob>();
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..threads {
+        let rx = rx.clone();
+        let data0 = pack.data0;
+        let file = DirectFile::open(&pack.path)?;
+        std::thread::spawn(move || loop {
+            let Ok(job) = rx.lock().unwrap().recv() else { return };
+            let slice = unsafe { std::slice::from_raw_parts_mut(job.dst_host as *mut u8, job.buf_len) };
+            let res = file.pread_exact(slice, data0 + job.off, job.nbytes).map_err(|e| e.to_string());
+            let _ = job.done.send(res);
+        });
+    }
+    Ok(tx)
+}
+
+extern "C" {
+    fn cudaHostAlloc(ptr: *mut *mut c_void, size: usize, flags: u32) -> i32;
+    fn cudaHostGetDevicePointer(dev: *mut *mut c_void, host: *mut c_void, flags: u32) -> i32;
+    fn cudaFreeHost(ptr: *mut c_void) -> i32;
+}
+
+/// Exact #[repr(C)] layout shared with glm.cu's GlmDoorbellCtrl (coherent mapped pinned memory).
+#[repr(C)]
+pub(crate) struct GlmDoorbellCtrl {
+    pub req_seq: AtomicU64,
+    pub ack_seq: AtomicU64,
+    pub dev_seq: u64,
+    pub layer: u32,
+    pub count: u32,
+    pub resp_cnt: u32,
+    pub failed: u32,
+    pub xs: [u32; 32],
+    pub vs: [f32; 32],
+    pub slots: [i32; 32],
+    pub k2g: [i32; 32],
+    pub k2u: [i32; 32],
+    pub k2d: [i32; 32],
+    pub census: [u32; 6],
+    pub stage_dev: u64,
+    pub stage_stride: u32,
+    pub _pad: u32,
+    pub dst_ptrs: [[u64; 9]; DB_MAX_STAGE],
+    pub dst_sizes: [[u32; 9]; DB_MAX_STAGE],
+}
+
+#[derive(Default)]
+struct DoorbellPass {
+    live: Vec<(usize, usize, usize, f32)>,
+    bytes: u64,
+    read_s: f64,
+    err: Option<String>,
+}
+
+struct DoorbellSync {
+    armed: bool,
+    stop: bool,
+    pass: DoorbellPass,
+}
+
+/// Graph-captured mapped coherent doorbell worker for GLM_HOT_MUST:
+/// armed around the single unbroken decode CUDA graph, parks on Condvar when idle (0% CPU).
+pub(crate) struct MustDoorbell {
+    host: *mut GlmDoorbellCtrl,
+    dev: *mut c_void,
+    stage_host: *mut u8,
+    pub pending_dev: DeviceBuffer<u8>,
+    pending_dirty: bool,
+    active: Arc<AtomicBool>,
+    sync: Arc<(Mutex<DoorbellSync>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+unsafe impl Send for MustDoorbell {}
+unsafe impl Sync for MustDoorbell {}
+
+impl MustDoorbell {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        pack: &Pack,
+        records: HashMap<(usize, usize), Record>,
+        slot_dsts: Vec<[(usize, usize); 9]>,
+        first_slot: usize,
+        world: usize,
+        hidden: usize,
+        moe_inter: usize,
+        nl: usize,
+        e: usize,
+    ) -> Result<Self> {
+        let mut host_raw: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { cudaHostAlloc(&mut host_raw, std::mem::size_of::<GlmDoorbellCtrl>(), 1 | 2) };
+        if rc != 0 {
+            return Err(format!("must doorbell: cudaHostAlloc failed ({rc})").into());
+        }
+        unsafe { std::ptr::write_bytes(host_raw as *mut u8, 0, std::mem::size_of::<GlmDoorbellCtrl>()) };
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { cudaHostGetDevicePointer(&mut dev, host_raw, 0) };
+        if rc != 0 {
+            unsafe { cudaFreeHost(host_raw) };
+            return Err(format!("must doorbell: cudaHostGetDevicePointer failed ({rc})").into());
+        }
+        let stage_stride = (pack.max_record + ALIGN - 1) & !(ALIGN - 1);
+        let stage_bytes = DB_MAX_STAGE * stage_stride;
+        let mut stage_raw: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { cudaHostAlloc(&mut stage_raw, stage_bytes, 1 | 2) };
+        if rc != 0 {
+            unsafe { cudaFreeHost(host_raw) };
+            return Err(format!("must doorbell: stage cudaHostAlloc({stage_bytes}) failed ({rc})").into());
+        }
+        let mut stage_dev: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { cudaHostGetDevicePointer(&mut stage_dev, stage_raw, 0) };
+        if rc != 0 {
+            unsafe {
+                cudaFreeHost(stage_raw);
+                cudaFreeHost(host_raw);
+            }
+            return Err(format!("must doorbell: stage cudaHostGetDevicePointer failed ({rc})").into());
+        }
+        let jobs = stage_readers(pack, PF_READERS)?;
+        let host = host_raw as *mut GlmDoorbellCtrl;
+        unsafe {
+            (*host).stage_dev = stage_dev as u64;
+            (*host).stage_stride = stage_stride as u32;
+        }
+        let pending_dev = DeviceBuffer::<u8>::zeroed(nl * e)?;
+        let active = Arc::new(AtomicBool::new(false));
+        let sync = Arc::new((Mutex::new(DoorbellSync { armed: false, stop: false, pass: DoorbellPass::default() }),
+                             Condvar::new()));
+        let active_w = active.clone();
+        let sync_w = sync.clone();
+        let host_addr = host as usize;
+        let stage_addr = stage_raw as usize;
+        let max_slots = slot_dsts.len();
+        let worker = std::thread::spawn(move || {
+            let ctrl = host_addr as *mut GlmDoorbellCtrl;
+            let mut last_seq = 0u64;
+            loop {
+                {
+                    let (lk, cv) = &*sync_w;
+                    let mut st = lk.lock().unwrap();
+                    while !st.armed && !st.stop {
+                        st = cv.wait(st).unwrap();
+                    }
+                    if st.stop {
+                        return;
+                    }
+                }
+                let mut used = 0usize;
+                let mut pass = DoorbellPass::default();
+                while active_w.load(Ordering::Acquire) {
+                    let req = unsafe { (*ctrl).req_seq.load(Ordering::Acquire) };
+                    if req > last_seq {
+                        last_seq = req;
+                        let t0 = Instant::now();
+                        let l = unsafe { std::ptr::read_volatile(&(*ctrl).layer) } as usize;
+                        let count = (unsafe { std::ptr::read_volatile(&(*ctrl).count) } as usize).min(DB_MAX_STAGE);
+                        let take = count.min(max_slots.saturating_sub(used));
+                        let mut waits = Vec::with_capacity(take);
+                        let mut err_msg: Option<String> = None;
+                        for i in 0..take {
+                            let x = unsafe { std::ptr::read_volatile(&(*ctrl).xs[i]) } as usize;
+                            let v = unsafe { std::ptr::read_volatile(&(*ctrl).vs[i]) };
+                            let Some(&rec) = records.get(&(l, x)) else {
+                                err_msg = Some(format!("must doorbell: no record ({l}, {x})"));
+                                break;
+                            };
+                            let rel_slot = used + i;
+                            let slot = first_slot + rel_slot;
+                            let sz = crate::arena::record_sizes(rec.bits, world, hidden, moe_inter);
+                            let d = slot_dsts[rel_slot];
+                            let (tx, rx) = mpsc::channel();
+                            let dst_host = stage_addr + i * stage_stride;
+                            let buf_len = (rec.nbytes + ALIGN - 1) & !(ALIGN - 1);
+                            if jobs.send(StageReadJob { off: rec.off, nbytes: rec.nbytes, dst_host, buf_len, done: tx }).is_err() {
+                                err_msg = Some("must doorbell: reader threads gone".into());
+                                break;
+                            }
+                            waits.push((slot, x, v, rec, d, sz, rx));
+                        }
+                        let mut loaded = 0usize;
+                        for (i, (slot, x, v, rec, d, sz, rx)) in waits.into_iter().enumerate() {
+                            match rx.recv() {
+                                Ok(Ok(())) => {
+                                    unsafe {
+                                        std::ptr::write_volatile(&mut (*ctrl).slots[i], slot as i32);
+                                        std::ptr::write_volatile(&mut (*ctrl).k2g[i], (2 * rec.bits[0]) as i32);
+                                        std::ptr::write_volatile(&mut (*ctrl).k2u[i], (2 * rec.bits[1]) as i32);
+                                        std::ptr::write_volatile(&mut (*ctrl).k2d[i], (2 * rec.bits[2]) as i32);
+                                        for t in 0..9 {
+                                            std::ptr::write_volatile(&mut (*ctrl).dst_ptrs[i][t], d[t].0 as u64);
+                                            std::ptr::write_volatile(&mut (*ctrl).dst_sizes[i][t], sz[t] as u32);
+                                        }
+                                    }
+                                    pass.live.push((slot, l, x, v));
+                                    pass.bytes += rec.nbytes as u64;
+                                    loaded += 1;
+                                }
+                                Ok(Err(e)) => {
+                                    err_msg = Some(format!("must doorbell read ({l}, {x}): {e}"));
+                                    break;
+                                }
+                                Err(_) => {
+                                    err_msg = Some("must doorbell: reader thread dropped".into());
+                                    break;
+                                }
+                            }
+                        }
+                        used += loaded;
+                        pass.read_s += t0.elapsed().as_secs_f64();
+                        if err_msg.is_some() && pass.err.is_none() {
+                            pass.err = err_msg;
+                        }
+                        unsafe {
+                            std::ptr::write_volatile(&mut (*ctrl).resp_cnt, loaded as u32);
+                            std::sync::atomic::fence(Ordering::Release);
+                            (*ctrl).ack_seq.store(req, Ordering::Release);
+                        }
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+                let (lk, cv) = &*sync_w;
+                let mut st = lk.lock().unwrap();
+                st.pass = pass;
+                st.armed = false;
+                cv.notify_all();
+            }
+        });
+        Ok(MustDoorbell {
+            host,
+            dev,
+            stage_host: stage_raw as *mut u8,
+            pending_dev,
+            pending_dirty: false,
+            active,
+            sync,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn dev_ptr(&self) -> *mut c_void {
+        self.dev
+    }
+
+    fn arm(&self) {
+        self.active.store(true, Ordering::Release);
+        let (lk, cv) = &*self.sync;
+        let mut st = lk.lock().unwrap();
+        st.armed = true;
+        cv.notify_one();
+    }
+
+    fn disarm(&self) -> (DoorbellPass, [u32; 6], bool) {
+        self.active.store(false, Ordering::Release);
+        let (lk, cv) = &*self.sync;
+        let mut st = lk.lock().unwrap();
+        while st.armed {
+            st = cv.wait(st).unwrap();
+        }
+        let pass = std::mem::take(&mut st.pass);
+        let mut census = [0u32; 6];
+        let failed = unsafe {
+            for j in 0..6 {
+                census[j] = std::ptr::read_volatile(&(*self.host).census[j]);
+                std::ptr::write_volatile(&mut (*self.host).census[j], 0);
+            }
+            std::ptr::read_volatile(&(*self.host).failed) != 0
+        };
+        (pass, census, failed)
+    }
+}
+
+impl Drop for MustDoorbell {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+        {
+            let (lk, cv) = &*self.sync;
+            let mut st = lk.lock().unwrap();
+            st.stop = true;
+            st.armed = false;
+            cv.notify_all();
+        }
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+        unsafe {
+            cudaFreeHost(self.stage_host as *mut c_void);
+            cudaFreeHost(self.host as *mut c_void);
+        }
+    }
+}
 
 /// Reader threads for prefill loads (their own: a background adaptation's reads queue on the
 /// adaptation's threads, and a prefill load would wait behind them).
@@ -69,6 +382,7 @@ pub struct PfLoad {
     pub must_boot: Option<f32>,
     /// (slot, layer, expert, share) read for the decode layer in flight
     pub(crate) must_live: Vec<(usize, usize, usize, f32)>,
+    pub(crate) doorbell: Option<MustDoorbell>,
     jobs: Option<mpsc::Sender<ReadJob>>,
     ids: Vec<i32>,
     ws: Vec<f32>,
@@ -153,7 +467,7 @@ impl Engine {
         }
         let n = self.opt.moe_rows.max(1) * self.cfg.topk;
         self.pf = Some(PfLoad { th, on: true, first: self.arena.slots - 1 - slots, slots, live: vec![], must: None,
-                                must_boot: None, must_live: vec![], jobs: None, ids: vec![0; n], ws: vec![0.0; n] });
+                                must_boot: None, must_live: vec![], doorbell: None, jobs: None, ids: vec![0; n], ws: vec![0.0; n] });
         Ok(())
     }
 
@@ -272,9 +586,98 @@ impl Engine {
         if !self.hot.as_ref().is_some_and(|h| h.asynch.is_some()) {
             return Err("GLM_HOT_MUST rides on async hot reads: it needs GLM_HOT=1 and GLM_HOT_ASYNC=1".into());
         }
+        let use_db = std::env::var("TIDELM_GLM_DOORBELL").as_deref() != Ok("0");
         let pf = self.pf.as_mut().ok_or("GLM_HOT_MUST reads into the prefill loads' scratch slots: GLM_PF_LOAD must be on")?;
         pf.must = Some(th);
         pf.must_boot = Some(th);
+        if use_db && pf.doorbell.is_none() {
+            let slot_dsts: Vec<[(usize, usize); 9]> = (0..pf.slots).map(|s| self.arena.slot_dsts(pf.first + s)).collect();
+            pf.doorbell = Some(MustDoorbell::new(
+                &self.pack,
+                self.pack.records.clone(),
+                slot_dsts,
+                pf.first,
+                self.world,
+                self.cfg.hidden,
+                self.cfg.moe_inter,
+                self.cfg.n_layers(),
+                self.cfg.experts,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// True when GLM_HOT_MUST runs via the single-graph mapped coherent doorbell (no 76-segment split,
+    /// no per-layer host syncs, full shared_up / routed gate+up overlap).
+    pub(crate) fn use_doorbell(&self) -> bool {
+        let Some(pf) = self.pf.as_ref() else { return false };
+        let Some(must_th) = pf.must else { return false };
+        if pf.doorbell.is_none() {
+            return false;
+        }
+        let Some(hot) = self.hot.as_ref() else { return false };
+        if hot.asynch.is_none() {
+            return false;
+        }
+        // When must_th <= rescue_th (or rescue is off), every miss >= rescue_th is already rescued by must.
+        hot.rescue.is_none_or(|r| must_th <= r)
+    }
+
+    /// Upload pending mask (if any background adaptation newcomers exist) and arm the doorbell worker
+    /// before launching the unbroken single-graph decode pass.
+    pub(crate) fn doorbell_arm(&mut self) -> Result<()> {
+        let nl = self.cfg.n_layers();
+        let e = self.cfg.experts;
+        let has_pending = self.adapt_bg.as_ref().is_some_and(|a| !a.newcomers.is_empty());
+        let Some(pf) = self.pf.as_mut() else { return Ok(()) };
+        let Some(db) = pf.doorbell.as_mut() else { return Ok(()) };
+        if has_pending {
+            let mut mask = vec![0u8; nl * e];
+            if let Some(a) = &self.adapt_bg {
+                for &idx in &a.newcomers {
+                    if idx < mask.len() {
+                        mask[idx] = 1;
+                    }
+                }
+            }
+            db.pending_dev.upload_async(0, &mask, &self.st)?;
+            db.pending_dirty = true;
+        } else if db.pending_dirty {
+            db.pending_dev.zero_async(&self.st)?;
+            db.pending_dirty = false;
+        }
+        db.arm();
+        Ok(())
+    }
+
+    /// Disarm the doorbell worker after `read_tokens` synced the stream, fold stats & census,
+    /// and release/keep any scratch-slot experts loaded during the pass.
+    pub(crate) fn doorbell_finish(&mut self) -> Result<()> {
+        let (pass, census, failed) = {
+            let Some(pf) = self.pf.as_mut() else { return Ok(()) };
+            let Some(db) = pf.doorbell.as_ref() else { return Ok(()) };
+            db.disarm()
+        };
+        if failed {
+            return Err("must doorbell: GPU timed out waiting for host NVMe reader".into());
+        }
+        if let Some(err) = pass.err {
+            return Err(err.into());
+        }
+        let st = &mut self.res.stats.pf;
+        st.must_passes += 1;
+        st.must_reads += pass.live.len() as u64;
+        st.must_bytes += pass.bytes;
+        st.must_s += pass.read_s;
+        for j in 0..6 {
+            st.must_census[j] += census[j] as u64;
+        }
+        if !pass.live.is_empty() {
+            if let Some(pf) = self.pf.as_mut() {
+                pf.must_live.extend(pass.live);
+            }
+            self.must_release()?;
+        }
         Ok(())
     }
 

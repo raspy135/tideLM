@@ -65,6 +65,17 @@ extern "C" {
                          members: *const c_void, z: *mut c_void, k: c_int, n: c_int, p: c_int, sk: c_int,
                          maxm: c_int, slots: c_int, nexp_max: c_int, mats: c_int, nt: c_int, warps: c_int,
                          pf: c_int, lo: c_int, hi: c_int, cb: c_int, s: CudaStream);
+    pub fn exl3m_grouped_cap(x0: *const c_void, x1: *const c_void, tp0: *const c_void, tp1: *const c_void,
+                             k2_0: *const c_void, k2_1: *const c_void, uids: *const c_void, ucount: *const c_void,
+                             members: *const c_void, z: *mut c_void, k: c_int, n: c_int, p: c_int, sk: c_int,
+                             maxm: c_int, slots: c_int, nexp_max: c_int, mats: c_int, nt: c_int, warps: c_int,
+                             pf: c_int, lo: c_int, hi: c_int, cb: c_int, row_cap: c_int, s: CudaStream);
+    pub fn exl3m_grouped_out(x0: *const c_void, x1: *const c_void, tp0: *const c_void, tp1: *const c_void,
+                             k2_0: *const c_void, k2_1: *const c_void, uids: *const c_void, ucount: *const c_void,
+                             members: *const c_void, z: *mut c_void, k: c_int, n: c_int, p: c_int, sk: c_int,
+                             maxm: c_int, slots: c_int, nexp_max: c_int, mats: c_int, nt: c_int, warps: c_int,
+                             pf: c_int, lo: c_int, hi: c_int, cb: c_int, row_cap: c_int, svh: *const c_void,
+                             out: *mut c_void, out_bf16: c_int, s: CudaStream);
     pub fn exl3m_prefill(x0: *const c_void, x1: *const c_void, tp0: *const c_void, tp1: *const c_void,
                          k2_0: *const c_void, k2_1: *const c_void, uids: *const c_void, ucount: *const c_void,
                          members: *const c_void, z: *mut c_void, k: c_int, n: c_int, p: c_int, slots: c_int,

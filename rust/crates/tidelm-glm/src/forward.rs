@@ -82,6 +82,7 @@ const OP_BENCH_KNOB: u32 = 12;
 const OP_SNAP_WANT: u32 = 13;
 const OP_SNAP_COMMIT: u32 = 14;
 const OP_NAN_SCAN: u32 = 15;
+const OP_DRAFT_PASS: u32 = 16;
 
 /// Schedule knobs a benchmark can switch on both ranks inside one boot (Engine::bench_knob): each
 /// moves no value, only when and where kernels run.
@@ -542,6 +543,7 @@ impl Engine {
             tidelm_kernels::ds41::ds_set_pdl(pdl);
             tidelm_kernels::flash::flash_set_pdl(pdl);
             tidelm_kernels::inkling::ink_set_pdl(pdl);
+            tidelm_comm::roce::set_pdl(pdl != 0);
             tidelm_kernels::exl3::exl3m_set_evict_first(ef);
             tidelm_kernels::glm::glm_set_stream_loads(ef);
             tidelm_kernels::ds41::ds_set_stream_weights(ef);
@@ -840,7 +842,13 @@ impl Engine {
             unsafe { tidelm_cuda::memcpy_async(full, local, m * n * esz, tidelm_cuda::ffi::MEMCPY_DEVICE_TO_DEVICE, &self.st)? };
             return Ok(());
         }
-        self.gather(local, m * n * esz, np(&self.act.gs), big)?;
+        let nbytes = m * n * esz;
+        if let Some(p) = &self.pair {
+            if !big && nbytes <= ROCE_BYTES {
+                return p.roce.gather_unshard(local, full, m, n * esz, &self.st);
+            }
+        }
+        self.gather(local, nbytes, np(&self.act.gs), big)?;
         ck(unsafe { glm_unshard(self.st.raw(), np(&self.act.gs), 0, full, m as i32, n as i32, self.world as i32, esz as i32) },
            "unshard")
     }
@@ -860,6 +868,9 @@ impl Engine {
             }
             p.comm.allreduce_f32(buf, n, &self.st)?;
             return ck(unsafe { glm_f32_bf16(st, buf, out, n as i64) }, "f32 -> bf16");
+        }
+        if n * 4 <= ROCE_BYTES && self.world == 2 {
+            return p.roce.gather_sum2(buf, out, n, true, &self.st);
         }
         self.gather(buf, n * 4, np(&self.act.gs), false)?;
         ck(unsafe { glm_sum2(st, np(&self.act.gs), n as i64, out, std::ptr::null_mut()) }, "sum2")
@@ -1470,9 +1481,10 @@ impl Engine {
                                         uids, np(&a.ucount), np(&a.members), np(&a.zup), h as i32, il as i32, p as i32,
                                         k as i32, nexp, 2, 4, 1, 8, -4, st);
             } else {
-                exl3m_grouped(np(&a.xh0), np(&a.xh1), np(&arena.t1p), np(&arena.t3p), np(&arena.k2g), np(&arena.k2u), uids,
-                              np(&a.ucount), np(&a.members), np(&a.zup), h as i32, il as i32, p as i32, sk_up, maxm, k as i32,
-                              nexp, 2, 8, 4, if decode { DECODE_PF_ROUTED } else { 2 }, 2, 10, arena.cb, st);
+                exl3m_grouped_cap(np(&a.xh0), np(&a.xh1), np(&arena.t1p), np(&arena.t3p), np(&arena.k2g), np(&arena.k2u), uids,
+                                  np(&a.ucount), np(&a.members), np(&a.zup), h as i32, il as i32, p as i32, sk_up, maxm, k as i32,
+                                  nexp, 2, 8, 4, if decode { DECODE_PF_ROUTED } else { 2 }, 2, arena.max_k2.max(8), arena.cb,
+                                  n as i32, st);
             }
             if !(up_tiled && self.fat && !soft) {
                 let suh2 = (arena.pool(5) as *mut u16).add(self.rank * il) as *const c_void;
@@ -1538,9 +1550,10 @@ impl Engine {
                                         uids, np(&a.ucount), np(&a.members), np(&a.zd), kd as i32, dn as i32, p as i32,
                                         k as i32, nexp, 1, 4, 1, 8, -4, st);
             } else {
-                exl3m_grouped(np(&a.xdf), np(&a.xdf), np(&arena.t2p), np(&arena.t2p), np(&arena.k2d), np(&arena.k2d), uids,
-                              np(&a.ucount), np(&a.members), np(&a.zd), kd as i32, dn as i32, p as i32, sk_dn, maxm, k as i32,
-                              nexp, 1, 8, 4, if decode { DECODE_PF_ROUTED } else { 2 }, 2, 10, arena.cb, st);
+                exl3m_grouped_cap(np(&a.xdf), np(&a.xdf), np(&arena.t2p), np(&arena.t2p), np(&arena.k2d), np(&arena.k2d), uids,
+                                  np(&a.ucount), np(&a.members), np(&a.zd), kd as i32, dn as i32, p as i32, sk_dn, maxm, k as i32,
+                                  nexp, 1, 8, 4, if decode { DECODE_PF_ROUTED } else { 2 }, 2, arena.max_k2.max(8), arena.cb,
+                                  n as i32, st);
             }
             if shared {
                 exl3m_down_combine_shared(np(&a.zd), np(&a.pick), arena.pool(8), np(&a.wts), np(&a.local), n as i32, p as i32,
@@ -1776,6 +1789,20 @@ impl Engine {
             self.layer_pre(end, t, false)?;
             self.moe_exact(end, 0, t)?;
             self.prefetch_join()?;
+            if self.use_doorbell() {
+                // Single-graph mapped coherent doorbell: keep shared_up overlapping with routed gate+up
+                // and only ring host NVMe readers on the ~0.2% of layers with a miss >= must_thr.
+                let pf = self.pf.as_ref().unwrap();
+                let db = pf.doorbell.as_ref().unwrap();
+                let thr = pf.must.unwrap();
+                ck(unsafe {
+                    glm_must_doorbell(self.st.raw(), self.hot_region(end), np(&self.lut), np(&self.allowed),
+                                      np(&db.pending_dev), np(&self.arena.k2g), np(&self.arena.k2u),
+                                      np(&self.arena.k2d), db.dev_ptr(), end as i32, t as i32,
+                                      self.cfg.topk as i32, self.cfg.experts as i32, thr)
+                }, "must doorbell")?;
+                return Ok(());
+            }
             let must = self.pf.as_ref().is_some_and(|p| p.must.is_some());
             if let Some(h) = self.hot.as_ref().filter(|h| h.asynch.is_none() || h.rescue.is_some() || must) {
                 // a segment its own graph (synchronous or rescue hot reads): its side work ends inside it
@@ -1845,9 +1872,12 @@ impl Engine {
     fn head_dev(&self, x: *const c_void, t: usize, mtp: bool) -> Result<()> {
         let a = &self.act;
         let st = self.st.raw();
-        // an MTP pass's drafts over the listed vocabulary: the draft head's columns (ids on the host)
+        // an MTP pass's drafts over the listed vocabulary: the draft head's columns (sharded across TP ranks)
         let (head, vl, off) = match self.draft_head(mtp) {
-            Some(d) => (&d.head, d.ids.len(), 0),
+            Some(d) => {
+                let dvl = d.ids.len() / self.world;
+                (&d.head, dvl, self.rank * dvl)
+            }
             None => (&self.w.head, self.vl, self.rank * self.vl),
         };
         self.lin(head, x, self.cfg.hidden, t, np(&a.head), false)?;
@@ -1894,10 +1924,16 @@ impl Engine {
         self.w.draft.as_ref().is_none_or(|d| d.listed.get(id as usize).copied().unwrap_or(false))
     }
 
-    /// The MTP passes from here on: over the listed vocabulary (`listed`) or over every id. One
-    /// box's choice (a pair holds no draft head), so nothing is mirrored.
-    pub fn set_draft_pass(&mut self, listed: bool) {
-        self.draft_pass = listed;
+    /// The MTP passes from here on: over the listed vocabulary (`listed`) or over every id.
+    /// Mirrored to rank 1 when changed so both ranks stay in lockstep on the sharded draft head.
+    pub fn set_draft_pass(&mut self, listed: bool) -> Result<()> {
+        if self.draft_pass != listed {
+            self.mirror(|m| {
+                m.u32(OP_DRAFT_PASS).u32(listed as u32);
+            })?;
+            self.draft_pass = listed;
+        }
+        Ok(())
     }
 
     /// Row `row` of the last sampled pass: its candidates over the pair's vocabulary.
@@ -1913,7 +1949,10 @@ impl Engine {
                 if id >= 0 {
                     rc.vals.push(r[2 + i]);
                     rc.ids.push(match self.w.draft.as_ref().filter(|_| self.cand_listed) {
-                        Some(d) => d.ids.get(id as usize).copied().unwrap_or(id as u32),
+                        Some(d) => {
+                            let dvl = d.ids.len() / self.world;
+                            d.ids.get(id as usize + w * dvl).copied().unwrap_or(id as u32)
+                        }
                         None => (id as usize + w * self.vl) as u32,
                     });
                 }
@@ -1951,10 +1990,17 @@ impl Engine {
 
     fn full_row_local(&mut self, row: usize) -> Result<Vec<f32>> {
         if let Some(d) = self.w.draft.as_ref().filter(|_| self.cand_listed) {
-            // a draft pass's row: its listed columns, every other id at -inf (q = 0 there)
+            // a draft pass's row: its listed columns (sharded across TP ranks), every other id at -inf
             let n = d.ids.len();
+            let dvl = n / self.world;
             let mut cols = vec![0f32; n];
-            self.act.head.download_async(row * n, &mut cols, &self.st)?;
+            if self.world > 1 {
+                self.gather(at(&self.act.head, row * dvl), dvl * 4, np(&self.act.gs), false)?;
+                self.act.gs.download_async(0, unsafe { std::slice::from_raw_parts_mut(cols.as_mut_ptr() as *mut u8, n * 4) },
+                                           &self.st)?;
+            } else {
+                self.act.head.download_async(row * n, &mut cols, &self.st)?;
+            }
             self.st.synchronize()?;
             let mut out = vec![f32::NEG_INFINITY; self.cfg.vocab];
             for (&i, &z) in d.ids.iter().zip(&cols) {
@@ -2085,6 +2131,10 @@ impl Engine {
             return g.launch(&self.st).map_err(Into::into);
         }
         work(self)?;
+        // Wait for the eager pass to finish before beginning capture/instantiation: if the eager
+        // pass rings the mapped must-rescue doorbell, cudaGraphInstantiate holding the driver lock
+        // can deadlock against the host NVMe reader thread's cudaMemcpyAsync.
+        self.st.synchronize()?;
         self.st.begin_capture()?;
         let recorded = work(self);
         let g = self.st.end_capture();
@@ -2108,8 +2158,8 @@ pub struct RowCands {
 /// serves any split of t rows into nl lanes), and an MTP pass's hidden source.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum GraphKey {
-    /// decoder rows t, the whole pass
-    Target { t: usize, nl: usize, sampled: bool },
+    /// decoder rows t, the whole pass (doorbell: mapped coherent must-rescue inside the single graph)
+    Target { t: usize, nl: usize, sampled: bool, doorbell: bool },
     /// decoder rows t, one segment between hot-read points
     Segment { t: usize, nl: usize, seg: usize, sampled: bool },
     Mtp { t: usize, nl: usize, logits: bool, hidden: u16, sampled: bool, listed: bool },
@@ -2607,6 +2657,7 @@ impl Engine {
         let t = ids.len();
         let nl = groups.len();
         self.stage(ids, groups, false)?;
+        let mut doorbell_armed = false;
         if t <= MAX_ROWS && self.graphs && self.act_debug_now() {
             // TIDELM_GLM_ACT_PLAN (debug): this pass's graph run as its segments, eagerly, with
             // the residual stream's statistics between them
@@ -2616,10 +2667,11 @@ impl Engine {
             }
         } else if t <= MAX_ROWS && self.graphs {
             // segments with host points when hot reads are synchronous, or GLM_HOT_RESCUE reads
-            // inline beside the async plan; else the whole pass one graph (its table copy inside)
-            // (or GLM_HOT_MUST's, pfload.rs)
+            // inline beside the async plan (unless covered by the single-graph mapped doorbell);
+            // else the whole pass one graph (its table copy inside)
+            let doorbell = self.use_doorbell();
             let must = self.pf.as_ref().is_some_and(|p| p.must.is_some());
-            if self.hot.as_ref().is_some_and(|h| h.asynch.is_none() || h.rescue.is_some() || must) {
+            if !doorbell && self.hot.as_ref().is_some_and(|h| h.asynch.is_none() || h.rescue.is_some() || must) {
                 self.hot_begin();
                 let n = self.moe_layers.len();
                 for seg in 0..=n {
@@ -2630,9 +2682,20 @@ impl Engine {
                 }
                 self.hot_release()?;
             } else {
+                if doorbell {
+                    self.doorbell_arm()?;
+                    doorbell_armed = true;
+                }
                 let nseg = self.moe_layers.len() + 1;
-                self.replay(GraphKey::Target { t, nl, sampled: self.sampled },
-                            |e| (0..nseg).try_for_each(|seg| e.decode_segment(seg, t)))?;
+                let res = self.replay(GraphKey::Target { t, nl, sampled: self.sampled, doorbell },
+                                      |e| (0..nseg).try_for_each(|seg| e.decode_segment(seg, t)));
+                if let Err(err) = res {
+                    if doorbell_armed {
+                        let _ = self.st.synchronize();
+                        let _ = self.doorbell_finish();
+                    }
+                    return Err(err);
+                }
             }
         } else {
             self.layers(t, false)?;
@@ -2642,6 +2705,9 @@ impl Engine {
         self.last_rows = t;
         self.flash_commit(groups);
         let out = self.read_tokens(t)?;
+        if doorbell_armed {
+            self.doorbell_finish()?;
+        }
         if t <= MAX_ROWS {
             self.route_record(ids, groups); // the expert map's routes, from the table hot_plan reads
             self.hot_plan(ids, groups[0].2)?; // wider passes leave no candidates (moe_exact)
@@ -2722,11 +2788,7 @@ impl Engine {
                 m.u32(g.lane as u32).u32(kind).u32(from).u32(g.pos0 as u32).u32s(g.ids);
             }
         })?;
-        let r = self.mtp_core(groups, logits)?;
-        if !logits {
-            self.st.synchronize()?;
-        }
-        Ok(r)
+        self.mtp_core(groups, logits)
     }
 
     /// Keep row `row` of the last forward's post-norm hidden as the selected lane's next MTP input.
@@ -3065,6 +3127,7 @@ impl Engine {
                 exl3m_set_pdl(on as i32);
                 tidelm_kernels::ds41::ds_set_pdl(on as i32);
                 tidelm_kernels::flash::flash_set_pdl(on as i32);
+                tidelm_comm::roce::set_pdl(on);
             },
             2 => unsafe {
                 tidelm_kernels::exl3::exl3m_set_evict_first(on as i32);
@@ -3182,7 +3245,6 @@ impl Engine {
                     let groups: Vec<MtpRows> = raw.iter().map(|(lane, h, pos0, ids)| MtpRows { lane: *lane, ids, hidden: *h, pos0: *pos0 })
                         .collect();
                     self.mtp_core(&groups, logits)?;
-                    self.st.synchronize()?;
                 }
                 OP_KEEP_HIDDEN => {
                     let (lane, row) = (r.u32()? as usize, r.u32()? as usize);
@@ -3193,6 +3255,9 @@ impl Engine {
                     let t0 = std::time::Instant::now();
                     let s = self.nan_scan_local(lane)?;
                     eprintln!("[nan-scan] rank 1 {s} ({:.2} s)", t0.elapsed().as_secs_f64());
+                }
+                OP_DRAFT_PASS => {
+                    self.draft_pass = r.u32()? != 0;
                 }
                 OP_SET_POS => {
                     self.select(r.u32()? as usize)?;

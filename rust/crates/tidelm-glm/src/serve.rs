@@ -1300,7 +1300,7 @@ impl Server {
                     r.folded = r.out.len();
                     listed &= blocks[k].copy || r.unlisted <= DRAFT_UNLISTED_MAX;
                 }
-                self.eng.set_draft_pass(listed);
+                self.eng.set_draft_pass(listed)?;
                 for &k in mtp_lanes.iter().filter(|&&k| !blocks[k].copy) {
                     let r = &mut runs[blocks[k].i];
                     r.stats.mtp_rounds += 1;

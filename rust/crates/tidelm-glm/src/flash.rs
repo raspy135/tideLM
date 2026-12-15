@@ -55,6 +55,10 @@ pub fn draft_ids(vocab: usize) -> Result<Option<Vec<u32>>> {
     draft_ids_from(DRAFT_RANKING_V1, DRAFT_ROWS, vocab)
 }
 
+pub fn draft_ids_with_default(vocab: usize, default_rows: usize) -> Result<Option<Vec<u32>>> {
+    draft_ids_from(DRAFT_RANKING_V1, default_rows, vocab)
+}
+
 /// draft_ids over another built-in ranking and default size (Inkling 2's: inkling_fwd.rs).
 pub fn draft_ids_from(builtin: &str, default_rows: usize, vocab: usize) -> Result<Option<Vec<u32>>> {
     let path = std::env::var("GLM_DRAFT_VOCAB").unwrap_or_default();

@@ -140,19 +140,26 @@ impl Exl3Mat {
         let r = rows * g;
         let split = if self.wide_rows > 0 && rows > self.wide_rows { self.split_wide } else { self.split };
         let (xin, xs) = if g > 1 {
-            ck(unsafe { glm_dup_rows(st.raw(), x, ldx as i64, s.xg.raw(), rows as i32, k as i32, g as i32) }, "dup rows")?;
-            (s.xg.raw() as *const c_void, k)
+            // Negative x_stride tells dense_rot_kernel to read input row r / g directly (no glm_dup_rows).
+            (x, -(ldx as i32))
         } else {
-            (x, ldx)
+            (x, ldx as i32)
         };
         unsafe {
-            exl3m_dense_rot(xin, xs as i32, self.suh.raw(), s.xh.raw(), r as i32, k as i32, g as i32, 1, st.raw());
+            exl3m_dense_rot(xin, xs, self.suh.raw(), s.xh.raw(), r as i32, k as i32, g as i32, 1, st.raw());
             let (uids, count, members) = m.get(g, rows);
-            exl3m_grouped(s.xh.raw(), s.xh.raw(), self.ptr.raw(), self.ptr.raw(), self.k2.raw(), self.k2.raw(), uids,
-                          count, members, s.z.raw(), k as i32, n as i32, r as i32, split as i32, MAX_MEMBERS,
-                          g as i32, g as i32, 1, self.nt as i32, 4, self.pf, 2, self.hi, self.cb, st.raw());
-            exl3m_dense_out(s.z.raw(), self.svh.raw(), out, r as i32, n as i32, split as i32, g as i32,
-                            out_bf16 as i32, st.raw());
+            if split == 1 && self.nt == 8 {
+                exl3m_grouped_out(s.xh.raw(), s.xh.raw(), self.ptr.raw(), self.ptr.raw(), self.k2.raw(), self.k2.raw(), uids,
+                                  count, members, s.z.raw(), k as i32, n as i32, r as i32, 1, MAX_MEMBERS,
+                                  g as i32, g as i32, 1, 8, 4, self.pf, 2, self.hi, self.cb, rows as i32,
+                                  self.svh.raw(), out, out_bf16 as i32, st.raw());
+            } else {
+                exl3m_grouped_cap(s.xh.raw(), s.xh.raw(), self.ptr.raw(), self.ptr.raw(), self.k2.raw(), self.k2.raw(), uids,
+                                  count, members, s.z.raw(), k as i32, n as i32, r as i32, split as i32, MAX_MEMBERS,
+                                  g as i32, g as i32, 1, self.nt as i32, 4, self.pf, 2, self.hi, self.cb, rows as i32, st.raw());
+                exl3m_dense_out(s.z.raw(), self.svh.raw(), out, r as i32, n as i32, split as i32, g as i32,
+                                out_bf16 as i32, st.raw());
+            }
         }
         ck(unsafe { tidelm_cuda::ffi::cudaGetLastError() }, "exl3 decode")
     }
@@ -347,10 +354,88 @@ impl<'a> Loader<'a> {
         let base = tr.raw() as i64;
         let ptr = DeviceBuffer::from_slice(&(0..g).map(|i| base + (i * tr_bytes) as i64).collect::<Vec<_>>())?;
         let k2 = DeviceBuffer::from_slice(&bits.iter().map(|&b| 2 * b as i32).collect::<Vec<_>>())?;
-        let hi = if bits.iter().all(|&b| b <= 5) { 10 } else { 16 };
+        let hi = if bits.iter().all(|&b| b <= 4) { 8 } else if bits.iter().all(|&b| b <= 5) { 10 } else { 16 };
         Ok(Exl3Mat { k, n, n_out: n_out.unwrap_or(n), g, bits, split, wide_rows: 0, split_wide: split, pf: DECODE_PF, nt: 8, tr, tr_bytes,
                      suh: DeviceBuffer::from_slice(&suh_all)?,
                      svh: DeviceBuffer::from_slice(&svh_all)?, ptr, k2, hi, cb })
+    }
+
+    /// Build a TP-sharded FP8 draft head over `ids` (length divisible by world * 32) by unpacking
+    /// `prefix` (EXL3 `lm_head`) in 8192-column slices on GPU, applying its H*svh / H*suh rotations,
+    /// and quantizing this rank's slice `ids[rank*dvl .. (rank+1)*dvl]` to 32x32 block-scaled FP8.
+    pub fn exl3_draft_head(&self, prefix: &str, ids: &[u32]) -> Result<Lin> {
+        let (r, w) = (self.rank, self.world);
+        if ids.len() % (w * 32) != 0 {
+            return Err(format!("{prefix}: draft vocab {} not divisible by {} * 32", ids.len(), w).into());
+        }
+        let dvl = ids.len() / w;
+        let my_ids = &ids[r * dvl..(r + 1) * dvl];
+        let (marker, want, cb) = if self.ck.meta(&format!("{prefix}.mcg_e4m3")).is_ok() {
+            ("mcg_e4m3", 0xCBAC_1FEDu32, CB_MCG_E4M3)
+        } else if self.ck.meta(&format!("{prefix}.mul1_e4m3")).is_ok() {
+            ("mul1_e4m3", 0x83DC_D12D, tidelm_kernels::exl3::CB_MUL1_E4M3)
+        } else {
+            ("mul1", 0x83DC_D12D, CB_MUL1)
+        };
+        let m = self.bytes(&format!("{prefix}.{marker}"))?;
+        if m.len() != 4 || u32::from_le_bytes([m[0], m[1], m[2], m[3]]) != want {
+            return Err(format!("{prefix}: not the {marker} codebook").into());
+        }
+        let meta = self.ck.meta(&format!("{prefix}.trellis")).map_err(|e| format!("{prefix}: {e}"))?;
+        let (kt, nt, w16) = (meta.shape[0], meta.shape[1], meta.shape[2]);
+        let bits = w16 / 16;
+        let tile = w16 * 2;
+        let k = kt * 16;
+        let tr = self.bytes(&format!("{prefix}.trellis"))?;
+        let suh = u16s(&self.bytes(&format!("{prefix}.suh"))?);
+        let svh = u16s(&self.bytes(&format!("{prefix}.svh"))?);
+        let suh_dev = DeviceBuffer::from_slice(&suh)?;
+        let dst_bf16 = DeviceBuffer::<u16>::new(dvl * k)?;
+        // Process columns in chunks of 512 tiles = 8192 cols (~100 MB temporary device buffers).
+        let chunk_nt = 512usize;
+        let mut t0 = 0usize;
+        while t0 < nt {
+            let ct = chunk_nt.min(nt - t0);
+            let c0 = t0 * 16;
+            let nc = ct * 16;
+            let mut cols: Vec<i32> = Vec::new();
+            let mut oidx: Vec<i32> = Vec::new();
+            for (oi, &id) in my_ids.iter().enumerate() {
+                let id = id as usize;
+                if id >= c0 && id < c0 + nc {
+                    cols.push((id - c0) as i32);
+                    oidx.push(oi as i32);
+                }
+            }
+            if !cols.is_empty() {
+                let mut tr_c = Vec::with_capacity(kt * ct * tile);
+                for ki in 0..kt {
+                    let row = ki * nt * tile;
+                    tr_c.extend_from_slice(&tr[row + t0 * tile..row + (t0 + ct) * tile]);
+                }
+                let tr_dev = DeviceBuffer::from_slice(&tr_c)?;
+                let svh_dev = DeviceBuffer::from_slice(&svh[c0..c0 + nc])?;
+                let wq = DeviceBuffer::<u16>::new(k * nc)?;
+                let m_bf16 = DeviceBuffer::<u16>::new(k * nc)?;
+                let cols_dev = DeviceBuffer::from_slice(&cols)?;
+                let oidx_dev = DeviceBuffer::from_slice(&oidx)?;
+                ck(unsafe { glm_exl3_unpack_cb(self.st.raw(), tr_dev.raw(), k as i32, nc as i32, bits as i32, cb, wq.raw()) },
+                   "draft head unpack")?;
+                ck(unsafe { glm_fwht_svh_f16_to_bf16(self.st.raw(), wq.raw(), svh_dev.raw(), m_bf16.raw(), k as i32, nc as i32) },
+                   "draft head fwht svh")?;
+                ck(unsafe { glm_gather_transpose_bf16(self.st.raw(), m_bf16.raw(), k as i32, nc as i32, cols_dev.raw(),
+                                                      oidx_dev.raw(), cols.len() as i32, dst_bf16.raw()) },
+                   "draft head gather")?;
+                self.st.synchronize()?;
+            }
+            t0 += ct;
+        }
+        ck(unsafe { glm_fwht_svh_bf16_inplace(self.st.raw(), dst_bf16.raw(), suh_dev.raw(), dvl as i32, k as i32) },
+           "draft head fwht suh")?;
+        self.st.synchronize()?;
+        let bf16_host = dst_bf16.download()?;
+        drop(dst_bf16);
+        Ok(Lin::Fp8(crate::lin::fp8_from_bf16(self.st, &bf16_host, dvl, k, 1)?))
     }
 
     /// kv_b (F16 [heads * 448, 512]) for this rank's heads, quantized to FP8 128x128 blocks with
@@ -709,6 +794,25 @@ impl Weights {
         let head = ld.exl3(&["lm_head"], SPLIT_HEAD, Cut::N, None)?;
         let norm = ld.bf16("model.norm.weight")?;
         let mut bytes = embed_q.len() + 4 * embed_s.len() + head.bytes();
+        // Listed vocabulary FP8 draft head for MTP passes (sharded across TP ranks, lossless: target
+        // backbone verifies against the full EXL3 lm_head; GLM_DRAFT_VOCAB=all disables).
+        // On TP=2 default to 65,536 ids (32,768/rank = 201 MB/rank) so code prompts rarely fall back
+        // to the full EXL3 lm_head (57,344 had 34% fallback on code bench).
+        let default_draft_rows = if world > 1 { 65536 } else { crate::flash::DRAFT_ROWS };
+        let draft = match crate::flash::draft_ids_with_default(cfg.vocab, default_draft_rows)?
+            .filter(|ids| cfg.mtp && ids.len() % (world * 32) == 0)
+        {
+            Some(ids) => {
+                let dhead = ld.exl3_draft_head("lm_head", &ids)?;
+                log(&format!("[glm] draft head: {} of {} ids listed ({:.0} MB/rank FP8; GLM_DRAFT_VOCAB=all for none)",
+                             ids.len(), cfg.vocab, dhead.bytes() as f64 / 1e6));
+                bytes += dhead.bytes();
+                let mut listed = vec![false; cfg.vocab];
+                ids.iter().for_each(|&i| listed[i as usize] = true);
+                Some(DraftHead { head: dhead, ids, listed })
+            }
+            None => None,
+        };
         let mut layers = Vec::with_capacity(cfg.n_layers());
         for l in 0..cfg.n_layers() {
             let p = format!("model.layers.{l}.");
@@ -796,7 +900,7 @@ impl Weights {
             }
         }
         let (cs, sn) = rope_tables(cfg, max_seq);
-        Ok(Weights { layers, embed: Embed::Int8 { q: embed_q, s: embed_s }, norm, head: Lin::Exl3(head), draft: None,
+        Ok(Weights { layers, embed: Embed::Int8 { q: embed_q, s: embed_s }, norm, head: Lin::Exl3(head), draft,
                      cos: DeviceBuffer::from_slice(&cs)?, sin: DeviceBuffer::from_slice(&sn)?, bytes })
     }
 }

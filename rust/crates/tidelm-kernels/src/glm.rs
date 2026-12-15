@@ -99,4 +99,13 @@ extern "C" {
     pub fn glm_l2_experts(stream: CudaStream, pick: *const c_void, p: c_int, tp: *const c_void, k2: *const c_void, k: c_int,
                           n: c_int, ranges: c_int, run: u64, grid: c_int) -> c_int;
     pub fn glm_rank1(stream: CudaStream, x: *mut c_void, ldx: i64, r: *const c_void, alpha: f32, t: c_int, h: c_int) -> c_int;
+    pub fn glm_fwht_svh_f16_to_bf16(stream: CudaStream, wq: *const c_void, svh: *const c_void, out: *mut c_void,
+                                    rows: c_int, n: c_int) -> c_int;
+    pub fn glm_gather_transpose_bf16(stream: CudaStream, src: *const c_void, k: c_int, nc: c_int, col_ids: *const c_void,
+                                     out_idx: *const c_void, n_hit: c_int, dst: *mut c_void) -> c_int;
+    pub fn glm_fwht_svh_bf16_inplace(stream: CudaStream, buf: *mut c_void, suh: *const c_void, rows: c_int,
+                                     k: c_int) -> c_int;
+    pub fn glm_must_doorbell(stream: CudaStream, hot_region: *const c_void, lut: *mut c_void, allowed: *mut c_void,
+                             pending: *const c_void, k2g: *mut c_void, k2u: *mut c_void, k2d: *mut c_void,
+                             ctrl: *mut c_void, layer: c_int, t: c_int, topk: c_int, e: c_int, thr: f32) -> c_int;
 }
