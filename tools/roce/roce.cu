@@ -22,11 +22,24 @@
 // Data are only moved, never combined: the gathered bytes equal NCCL's.
 
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
 #include <stdint.h>
 
 #include "roce_common.h"
 
 namespace dsv41_roce {
+
+static int g_pdl = 0;
+
+void set_pdl(int on) { g_pdl = on ? 1 : 0; }
+
+__device__ __forceinline__ void pdl_wait() {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+}
+
+__device__ __forceinline__ void pdl_launch_dependents() {
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
 
 __device__ __forceinline__ uint32_t ld_relaxed_gpu(const uint32_t *p) {
     uint32_t v;
@@ -140,7 +153,99 @@ __device__ __forceinline__ void copy_bytes(uint8_t *dst, const uint8_t *src, uin
     }
 }
 
+// Unshard rank `src`'s [M][row_bytes] slice directly into out[m][src][row_bytes].
+template <bool SysSrc>
+__device__ __forceinline__ void unshard_bytes(uint8_t *dst, const uint8_t *src, uint64_t n, uint64_t row_bytes,
+                                              int rank_idx, int world, uint64_t index, uint64_t stride) {
+    const uint64_t a = reinterpret_cast<uint64_t>(dst) | reinterpret_cast<uint64_t>(src) | n | row_bytes;
+    if ((a & 15u) == 0u) {
+        const uint64_t packs = n >> 4;
+        const uint64_t row_p = row_bytes >> 4;
+        for (uint64_t i = index; i < packs; i += stride) {
+            const uint64_t row = i / row_p;
+            const uint64_t col = i - row * row_p;
+            uint4 v;
+            if (SysSrc) {
+                v = ld_relaxed_sys_v4(src + (i << 4));
+            } else {
+                v = reinterpret_cast<const uint4 *>(src)[i];
+            }
+            reinterpret_cast<uint4 *>(dst)[(row * static_cast<uint64_t>(world) + static_cast<uint64_t>(rank_idx)) * row_p + col] = v;
+        }
+    } else if ((a & 3u) == 0u) {
+        const uint64_t words = n >> 2;
+        const uint64_t row_w = row_bytes >> 2;
+        for (uint64_t i = index; i < words; i += stride) {
+            const uint64_t row = i / row_w;
+            const uint64_t col = i - row * row_w;
+            uint32_t v;
+            if (SysSrc) {
+                v = ld_relaxed_sys(reinterpret_cast<const uint32_t *>(src) + i);
+            } else {
+                v = reinterpret_cast<const uint32_t *>(src)[i];
+            }
+            reinterpret_cast<uint32_t *>(dst)[(row * static_cast<uint64_t>(world) + static_cast<uint64_t>(rank_idx)) * row_w + col] = v;
+        }
+    } else {
+        for (uint64_t i = index; i < n; i += stride) {
+            const uint64_t row = i / row_bytes;
+            const uint64_t col = i - row * row_bytes;
+            uint32_t v;
+            if (SysSrc) {
+                v = ld_relaxed_sys_u8(src + i);
+            } else {
+                v = src[i];
+            }
+            dst[(row * static_cast<uint64_t>(world) + static_cast<uint64_t>(rank_idx)) * row_bytes + col] =
+                static_cast<uint8_t>(v);
+        }
+    }
+}
+
+// Fused 2-rank f32 sum -> bf16 (ToBf16=true) or f32 (ToBf16=false): dst[i] = local[i] + peer[i]
+// (floating-point addition is commutative, so both ranks produce bit-identical results).
+template <bool ToBf16>
+__device__ __forceinline__ void sum2_f32(uint8_t *dst, const uint8_t *local_src, const uint8_t *peer_src,
+                                         uint64_t nbytes, uint64_t index, uint64_t stride) {
+    const uint64_t a = reinterpret_cast<uint64_t>(dst) | reinterpret_cast<uint64_t>(local_src) |
+                       reinterpret_cast<uint64_t>(peer_src) | nbytes;
+    if ((a & 15u) == 0u) {
+        const uint64_t packs = nbytes >> 4;
+        for (uint64_t i = index; i < packs; i += stride) {
+            const uint4 lu = reinterpret_cast<const uint4 *>(local_src)[i];
+            const uint4 pu = ld_relaxed_sys_v4(peer_src + (i << 4));
+            const float s0 = __uint_as_float(lu.x) + __uint_as_float(pu.x);
+            const float s1 = __uint_as_float(lu.y) + __uint_as_float(pu.y);
+            const float s2 = __uint_as_float(lu.z) + __uint_as_float(pu.z);
+            const float s3 = __uint_as_float(lu.w) + __uint_as_float(pu.w);
+            if constexpr (ToBf16) {
+                const __nv_bfloat162 b01 = __floats2bfloat162_rn(s0, s1);
+                const __nv_bfloat162 b23 = __floats2bfloat162_rn(s2, s3);
+                uint2 o;
+                o.x = *reinterpret_cast<const uint32_t *>(&b01);
+                o.y = *reinterpret_cast<const uint32_t *>(&b23);
+                reinterpret_cast<uint2 *>(dst)[i] = o;
+            } else {
+                reinterpret_cast<float4 *>(dst)[i] = make_float4(s0, s1, s2, s3);
+            }
+        }
+    } else {
+        const uint64_t nf = nbytes >> 2;
+        const float *lf = reinterpret_cast<const float *>(local_src);
+        const uint32_t *pu = reinterpret_cast<const uint32_t *>(peer_src);
+        for (uint64_t i = index; i < nf; i += stride) {
+            const float s = lf[i] + __uint_as_float(ld_relaxed_sys(pu + i));
+            if constexpr (ToBf16) {
+                reinterpret_cast<__nv_bfloat16 *>(dst)[i] = __float2bfloat16_rn(s);
+            } else {
+                reinterpret_cast<float *>(dst)[i] = s;
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(1024) gather_kernel(GatherArgs a) {
+    pdl_wait();
     __shared__ uint32_t s_flag;
     const uint32_t tid = threadIdx.x;
     const uint32_t gdim = gridDim.x;
@@ -155,6 +260,7 @@ __global__ void __launch_bounds__(1024) gather_kernel(GatherArgs a) {
     }
     __syncthreads();
     if (s_flag != 0u) {
+        pdl_launch_dependents();
         return;
     }
     const uint32_t seq = ld_relaxed_gpu(a.epoch) + 1u;
@@ -202,16 +308,41 @@ __global__ void __launch_bounds__(1024) gather_kernel(GatherArgs a) {
     }
     __syncthreads();
 
-    // 4. every rank's shard, in rank order (a timed-out wait leaves the peer slot unreliable: nothing is copied)
+    // Peer payload has arrived: allow the next kernel's prologue to launch while Step 4 writes outputs;
+    // its griddepcontrol.wait guarantees it will not read a.out until every gather CTA has exited.
+    pdl_launch_dependents();
+
+    // 4. every rank's shard (raw, fused unshard, or fused 2-rank f32 sum)
     if (s_flag == 0u) {
-        for (int src = 0; src < a.world; src++) {
-            uint8_t *dst = a.out + static_cast<uint64_t>(src) * a.nbytes;
-            if (src == a.rank) {
-                copy_bytes<false>(dst, a.in, a.nbytes, index, stride);
+        if (a.mode == 1) {
+            for (int src = 0; src < a.world; src++) {
+                if (src == a.rank) {
+                    unshard_bytes<false>(a.out, a.in, a.nbytes, a.row_bytes, src, a.world, index, stride);
+                } else {
+                    const uint8_t *peer_slot = reinterpret_cast<const uint8_t *>(
+                        a.recv_base + (static_cast<uint64_t>(src) * a.slots + slot) * a.slot_bytes);
+                    unshard_bytes<true>(a.out, peer_slot, a.nbytes, a.row_bytes, src, a.world, index, stride);
+                }
+            }
+        } else if (a.mode == 2 || a.mode == 3) {
+            const int peer = 1 - a.rank;
+            const uint8_t *peer_slot = reinterpret_cast<const uint8_t *>(
+                a.recv_base + (static_cast<uint64_t>(peer) * a.slots + slot) * a.slot_bytes);
+            if (a.mode == 2) {
+                sum2_f32<true>(a.out, a.in, peer_slot, a.nbytes, index, stride);
             } else {
-                const uint8_t *peer_slot = reinterpret_cast<const uint8_t *>(
-                    a.recv_base + (static_cast<uint64_t>(src) * a.slots + slot) * a.slot_bytes);
-                copy_bytes<true>(dst, peer_slot, a.nbytes, index, stride);
+                sum2_f32<false>(a.out, a.in, peer_slot, a.nbytes, index, stride);
+            }
+        } else {
+            for (int src = 0; src < a.world; src++) {
+                uint8_t *dst = a.out + static_cast<uint64_t>(src) * a.nbytes;
+                if (src == a.rank) {
+                    copy_bytes<false>(dst, a.in, a.nbytes, index, stride);
+                } else {
+                    const uint8_t *peer_slot = reinterpret_cast<const uint8_t *>(
+                        a.recv_base + (static_cast<uint64_t>(src) * a.slots + slot) * a.slot_bytes);
+                    copy_bytes<true>(dst, peer_slot, a.nbytes, index, stride);
+                }
             }
         }
     }
@@ -232,8 +363,17 @@ __global__ void __launch_bounds__(1024) gather_kernel(GatherArgs a) {
 }
 
 cudaError_t launch_gather(const GatherArgs &args, int grid, int threads, cudaStream_t stream) {
-    gather_kernel<<<grid, threads, 0, stream>>>(args);
-    return cudaGetLastError();
+    cudaLaunchConfig_t c = {};
+    c.gridDim = dim3(grid);
+    c.blockDim = dim3(threads);
+    c.dynamicSmemBytes = 0;
+    c.stream = stream;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    c.attrs = at;
+    c.numAttrs = g_pdl ? 1 : 0;
+    return cudaLaunchKernelEx(&c, gather_kernel, args);
 }
 
 }  // namespace dsv41_roce

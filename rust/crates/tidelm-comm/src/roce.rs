@@ -24,11 +24,24 @@ extern "C" {
     fn roce_proxy_start(p: *mut c_void, cpu: c_int, err: *mut c_char, err_len: c_int) -> c_int;
     fn roce_proxy_failed(p: *mut c_void, err: *mut c_char, err_len: c_int) -> c_int;
     fn roce_proxy_destroy(p: *mut c_void);
+    fn roce_set_pdl(on: c_int);
     #[allow(clippy::too_many_arguments)]
     fn roce_gather(stream: *mut c_void, input: *const c_void, out: *mut c_void, nbytes: u64, grid: c_int, threads: c_int,
                    recv_base: u64, flag_base: u64, send_base: u64, ctrl_base: u64, slot_bytes: u64, epoch: *mut c_void,
                    stage_ctr: *mut c_void, tail_ctr: *mut c_void, poison: *mut c_void, timeout_ns: u64, world: c_int,
                    rank: c_int, n_hca: c_int, flag_stride: c_int, slots: c_int) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn roce_gather_unshard(stream: *mut c_void, input: *const c_void, out: *mut c_void, nbytes: u64, row_bytes: u64,
+                           grid: c_int, threads: c_int, recv_base: u64, flag_base: u64, send_base: u64, ctrl_base: u64,
+                           slot_bytes: u64, epoch: *mut c_void, stage_ctr: *mut c_void, tail_ctr: *mut c_void,
+                           poison: *mut c_void, timeout_ns: u64, world: c_int, rank: c_int, n_hca: c_int,
+                           flag_stride: c_int, slots: c_int) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn roce_gather_sum2(stream: *mut c_void, input: *const c_void, out: *mut c_void, nbytes: u64, to_bf16: c_int,
+                        grid: c_int, threads: c_int, recv_base: u64, flag_base: u64, send_base: u64, ctrl_base: u64,
+                        slot_bytes: u64, epoch: *mut c_void, stage_ctr: *mut c_void, tail_ctr: *mut c_void,
+                        poison: *mut c_void, timeout_ns: u64, world: c_int, rank: c_int, n_hca: c_int,
+                        flag_stride: c_int, slots: c_int) -> c_int;
     fn cudaHostAlloc(ptr: *mut *mut c_void, size: usize, flags: u32) -> c_int;
     fn cudaHostGetDevicePointer(dev: *mut *mut c_void, host: *mut c_void, flags: u32) -> c_int;
     fn cudaFreeHost(ptr: *mut c_void) -> c_int;
@@ -88,6 +101,11 @@ pub fn detect(only: Option<&[String]>) -> Vec<Hca> {
     }
     out.sort_by_key(|h| h.ip);
     out
+}
+
+/// Enable or disable Programmatic Dependent Launch (PDL) on RoCE gather kernels.
+pub fn set_pdl(on: bool) {
+    unsafe { roce_set_pdl(if on { 1 } else { 0 }) };
 }
 
 /// A rank's RoCE runtime: its pinned region, the proxy thread, the device counters.
@@ -237,6 +255,56 @@ impl Roce {
         };
         if rc != 0 {
             return Err(format!("roce: gather launch failed ({rc})").into());
+        }
+        Ok(())
+    }
+
+    /// Fused all-gather + unshard: out [m][world][row_bytes] <- each rank's [m][row_bytes].
+    pub fn gather_unshard(&self, input: *const c_void, out: *mut c_void, m: usize, row_bytes: usize,
+                          stream: &Stream) -> Result<()> {
+        let nbytes = m * row_bytes;
+        if nbytes == 0 || row_bytes == 0 || nbytes as u64 > self.slot_bytes {
+            return Err(format!("roce: gather_unshard of {m}x{row_bytes} bytes (slot {})", self.slot_bytes).into());
+        }
+        let need = nbytes.div_ceil(PACK).div_ceil(2 * THREADS as usize).max(1);
+        let grid = need.next_power_of_two().min(MAX_BLOCKS);
+        let lg = grid.trailing_zeros() as usize;
+        let c = self.counters.raw() as *mut u32;
+        let rc = unsafe {
+            roce_gather_unshard(stream.raw(), input, out, nbytes as u64, row_bytes as u64, grid as c_int, THREADS,
+                                self.dev + self.lay[0], self.dev + self.lay[1], self.dev + self.lay[2],
+                                self.dev + self.lay[3], self.slot_bytes, c as *mut c_void, c.add(1 + lg) as *mut c_void,
+                                c.add(17 + lg) as *mut c_void, c.add(33) as *mut c_void, self.timeout_ns,
+                                self.world as c_int, self.rank as c_int, self.n_hca as c_int, self.lay[5] as c_int,
+                                self.lay[6] as c_int)
+        };
+        if rc != 0 {
+            return Err(format!("roce: gather_unshard launch failed ({rc})").into());
+        }
+        Ok(())
+    }
+
+    /// Fused 2-rank f32 sum: out [n] (bf16 if `to_bf16`, else f32) <- rank0[n] + rank1[n].
+    pub fn gather_sum2(&self, input: *const c_void, out: *mut c_void, n: usize, to_bf16: bool,
+                       stream: &Stream) -> Result<()> {
+        let nbytes = n * 4;
+        if nbytes == 0 || nbytes as u64 > self.slot_bytes || self.world != 2 {
+            return Err(format!("roce: gather_sum2 of {n} f32s (slot {}, world {})", self.slot_bytes, self.world).into());
+        }
+        let need = nbytes.div_ceil(PACK).div_ceil(2 * THREADS as usize).max(1);
+        let grid = need.next_power_of_two().min(MAX_BLOCKS);
+        let lg = grid.trailing_zeros() as usize;
+        let c = self.counters.raw() as *mut u32;
+        let rc = unsafe {
+            roce_gather_sum2(stream.raw(), input, out, nbytes as u64, if to_bf16 { 1 } else { 0 }, grid as c_int,
+                             THREADS, self.dev + self.lay[0], self.dev + self.lay[1], self.dev + self.lay[2],
+                             self.dev + self.lay[3], self.slot_bytes, c as *mut c_void, c.add(1 + lg) as *mut c_void,
+                             c.add(17 + lg) as *mut c_void, c.add(33) as *mut c_void, self.timeout_ns,
+                             self.world as c_int, self.rank as c_int, self.n_hca as c_int, self.lay[5] as c_int,
+                             self.lay[6] as c_int)
+        };
+        if rc != 0 {
+            return Err(format!("roce: gather_sum2 launch failed ({rc})").into());
         }
         Ok(())
     }

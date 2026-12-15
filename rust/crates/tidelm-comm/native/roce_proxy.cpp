@@ -618,13 +618,21 @@ int roce_proxy_failed(void *p, char *err, int err_len) {
 
 void roce_proxy_destroy(void *p) { delete static_cast<Proxy *>(p); }
 
-// recv [world x nbytes] <- every rank's [nbytes] in rank order, on `stream` (graph-capturable)
-int roce_gather(void *stream, const void *in, void *out, uint64_t nbytes, int grid, int threads, uint64_t recv_base,
-                uint64_t flag_base, uint64_t send_base, uint64_t ctrl_base, uint64_t slot_bytes, void *epoch,
-                void *stage_ctr, void *tail_ctr, void *poison, uint64_t timeout_ns, int world, int rank, int n_hca,
-                int flag_stride, int slots) {
+void roce_set_pdl(int on) { set_pdl(on); }
+
+static int roce_gather_mode(void *stream, const void *in, void *out, uint64_t nbytes, int grid, int threads,
+                            uint64_t recv_base, uint64_t flag_base, uint64_t send_base, uint64_t ctrl_base,
+                            uint64_t slot_bytes, void *epoch, void *stage_ctr, void *tail_ctr, void *poison,
+                            uint64_t timeout_ns, int world, int rank, int n_hca, int flag_stride, int slots,
+                            int mode, uint64_t row_bytes) {
     if (nbytes == 0 || nbytes > slot_bytes || grid < 1 || (grid & (grid - 1)) != 0 || threads < world * n_hca ||
         threads % 32 != 0 || threads > 1024) {
+        return int(cudaErrorInvalidValue);
+    }
+    if (mode == 1 && (row_bytes == 0 || (nbytes % row_bytes) != 0)) {
+        return int(cudaErrorInvalidValue);
+    }
+    if ((mode == 2 || mode == 3) && (world != 2 || (nbytes & 3u) != 0)) {
         return int(cudaErrorInvalidValue);
     }
     GatherArgs a;
@@ -647,7 +655,37 @@ int roce_gather(void *stream, const void *in, void *out, uint64_t nbytes, int gr
     a.n_hca = n_hca;
     a.flag_stride = flag_stride;
     a.slots = slots;
+    a.mode = mode;
+    a.row_bytes = row_bytes;
     return int(launch_gather(a, grid, threads, static_cast<cudaStream_t>(stream)));
+}
+
+// recv [world x nbytes] <- every rank's [nbytes] in rank order, on `stream` (graph-capturable)
+int roce_gather(void *stream, const void *in, void *out, uint64_t nbytes, int grid, int threads, uint64_t recv_base,
+                uint64_t flag_base, uint64_t send_base, uint64_t ctrl_base, uint64_t slot_bytes, void *epoch,
+                void *stage_ctr, void *tail_ctr, void *poison, uint64_t timeout_ns, int world, int rank, int n_hca,
+                int flag_stride, int slots) {
+    return roce_gather_mode(stream, in, out, nbytes, grid, threads, recv_base, flag_base, send_base, ctrl_base,
+                            slot_bytes, epoch, stage_ctr, tail_ctr, poison, timeout_ns, world, rank, n_hca,
+                            flag_stride, slots, 0, 0);
+}
+
+int roce_gather_unshard(void *stream, const void *in, void *out, uint64_t nbytes, uint64_t row_bytes, int grid,
+                        int threads, uint64_t recv_base, uint64_t flag_base, uint64_t send_base, uint64_t ctrl_base,
+                        uint64_t slot_bytes, void *epoch, void *stage_ctr, void *tail_ctr, void *poison,
+                        uint64_t timeout_ns, int world, int rank, int n_hca, int flag_stride, int slots) {
+    return roce_gather_mode(stream, in, out, nbytes, grid, threads, recv_base, flag_base, send_base, ctrl_base,
+                            slot_bytes, epoch, stage_ctr, tail_ctr, poison, timeout_ns, world, rank, n_hca,
+                            flag_stride, slots, 1, row_bytes);
+}
+
+int roce_gather_sum2(void *stream, const void *in, void *out, uint64_t nbytes, int to_bf16, int grid, int threads,
+                     uint64_t recv_base, uint64_t flag_base, uint64_t send_base, uint64_t ctrl_base,
+                     uint64_t slot_bytes, void *epoch, void *stage_ctr, void *tail_ctr, void *poison,
+                     uint64_t timeout_ns, int world, int rank, int n_hca, int flag_stride, int slots) {
+    return roce_gather_mode(stream, in, out, nbytes, grid, threads, recv_base, flag_base, send_base, ctrl_base,
+                            slot_bytes, epoch, stage_ctr, tail_ctr, poison, timeout_ns, world, rank, n_hca,
+                            flag_stride, slots, to_bf16 ? 2 : 3, 0);
 }
 
 }  // extern "C"

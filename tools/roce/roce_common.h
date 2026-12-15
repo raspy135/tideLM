@@ -40,8 +40,13 @@ struct GatherArgs {
     int n_hca;
     int flag_stride;
     int slots;
+    // Fused Step-4 modes (0: raw [world][nbytes], 1: unshard [M][world][row_bytes],
+    // 2: sum2 f32 -> bf16, 3: sum2 f32 -> f32). Default-zeroed for backwards compatibility.
+    int mode = 0;
+    uint64_t row_bytes = 0;
 };
 
+void set_pdl(int on);
 cudaError_t launch_gather(const GatherArgs &args, int grid, int threads, cudaStream_t stream);
 
 }  // namespace dsv41_roce
